@@ -1,0 +1,99 @@
+{
+  "version": 1,
+  "author": "IoMT Smart Healthcare Wristband Simulator",
+  "editor": "wokwi",
+  "parts": [
+    {
+      "type": "board-esp32-s3-devkitc-1",
+      "id": "esp",
+      "top": -40,
+      "left": -120,
+      "attrs": {}
+    },
+    {
+      "type": "board-ssd1306",
+      "id": "oled",
+      "top": -160,
+      "left": 140,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-ds1307",
+      "id": "rtc",
+      "top": 120,
+      "left": 140,
+      "attrs": {}
+    },
+    {
+      "type": "wokwi-potentiometer",
+      "id": "pot_bat",
+      "top": -20,
+      "left": 150,
+      "attrs": { "label": "LiPo Bat (3.0V-4.2V)" }
+    },
+    {
+      "type": "wokwi-buzzer",
+      "id": "buzzer",
+      "top": -160,
+      "left": -20,
+      "attrs": { "volume": "0.5" }
+    },
+    {
+      "type": "wokwi-led",
+      "id": "led_vib",
+      "top": -90,
+      "left": -20,
+      "attrs": { "color": "red", "label": "Vibration Motor" }
+    },
+    {
+      "type": "wokwi-resistor",
+      "id": "r_vib",
+      "top": -60,
+      "left": -60,
+      "attrs": { "value": "220" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_sos",
+      "top": 240,
+      "left": -70,
+      "attrs": { "color": "red", "label": "SOS" }
+    },
+    {
+      "type": "wokwi-pushbutton",
+      "id": "btn_mode",
+      "top": 240,
+      "left": 20,
+      "attrs": { "color": "green", "label": "MODE / PAGE" }
+    }
+  ],
+  "connections": [
+    ["esp:GND.1", "oled:GND", "black", ["v0"]],
+    ["esp:3V3", "oled:VCC", "red", ["v0"]],
+    ["esp:8", "oled:SDA", "green", ["v0"]],
+    ["esp:9", "oled:SCL", "gold", ["v0"]],
+
+    ["esp:GND.1", "rtc:GND", "black", ["v0"]],
+    ["esp:5V", "rtc:5V", "red", ["v0"]],
+    ["esp:8", "rtc:SDA", "green", ["v0"]],
+    ["esp:9", "rtc:SCL", "gold", ["v0"]],
+
+    ["esp:GND.1", "pot_bat:GND", "black", ["v0"]],
+    ["esp:3V3", "pot_bat:VCC", "red", ["v0"]],
+    ["esp:1", "pot_bat:SIG", "orange", ["v0"]],
+
+    ["esp:4", "buzzer:2", "orange", ["v0"]],
+    ["esp:GND.1", "buzzer:1", "black", ["v0"]],
+
+    ["esp:5", "r_vib:1", "blue", ["v0"]],
+    ["r_vib:2", "led_vib:A", "blue", ["v0"]],
+    ["esp:GND.1", "led_vib:C", "black", ["v0"]],
+
+    ["esp:6", "btn_sos:2.1", "purple", ["v0"]],
+    ["esp:GND.2", "btn_sos:1.1", "black", ["v0"]],
+
+    ["esp:7", "btn_mode:2.1", "cyan", ["v0"]],
+    ["esp:GND.2", "btn_mode:1.1", "black", ["v0"]]
+  ],
+  "dependencies": {}
+}
