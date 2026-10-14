@@ -1,0 +1,217 @@
+#include "touch_manager.h"
+
+TouchManager::TouchManager()
+    : _wire(&Wire),
+      _isAvailable(false),
+      _touchAddr(0),
+      _chipType(TouchChipType::NONE),
+      _isTouchDown(false),
+      _startX(0),
+      _startY(0),
+      _currentX(0),
+      _currentY(0),
+      _startTime(0),
+      _lastPollTime(0) {}
+
+bool TouchManager::pingAddress(uint8_t addr) {
+    if (!_wire) return false;
+    _wire->beginTransmission(addr);
+    return (_wire->endTransmission() == 0);
+}
+
+bool TouchManager::begin(TwoWire* wire) {
+    _wire = wire;
+    _isAvailable = false;
+    _chipType = TouchChipType::NONE;
+
+    if (!_wire) return false;
+
+    // 1. Quét an toàn các địa chỉ I2C của chip cảm ứng điện dung
+    if (pingAddress(0x38)) {
+        _touchAddr = 0x38;
+        _chipType = TouchChipType::FT6X36;
+        _isAvailable = true;
+        Serial.println("[TOUCH] Detected FT6236/FT6336 capacitive touch at I2C 0x38.");
+    } else if (pingAddress(0x15)) {
+        _touchAddr = 0x15;
+        _chipType = TouchChipType::CST816;
+        _isAvailable = true;
+        Serial.println("[TOUCH] Detected CST816 capacitive touch at I2C 0x15.");
+    } else if (pingAddress(0x5D)) {
+        _touchAddr = 0x5D;
+        _chipType = TouchChipType::GT911;
+        _isAvailable = true;
+        Serial.println("[TOUCH] Detected GT911 capacitive touch at I2C 0x5D.");
+    } else if (pingAddress(0x14)) {
+        _touchAddr = 0x14;
+        _chipType = TouchChipType::GT911;
+        _isAvailable = true;
+        Serial.println("[TOUCH] Detected GT911 capacitive touch at I2C 0x14.");
+    } else {
+        _isAvailable = false;
+        Serial.println("[TOUCH] No capacitive touch controller detected on I2C bus.");
+        Serial.println("[TOUCH] Screen navigation active via Buttons (GPIO 7/0) and Auto-Carousel.");
+    }
+
+    return _isAvailable;
+}
+
+bool TouchManager::readFT6x36(bool* touched, int16_t* x, int16_t* y, TouchGesture* hwGesture) {
+    *touched = false;
+    *hwGesture = TouchGesture::NONE;
+
+    _wire->beginTransmission(_touchAddr);
+    _wire->write(0x01); // Đọc từ thanh ghi Gesture ID
+    if (_wire->endTransmission() != 0) return false;
+
+    if (_wire->requestFrom(_touchAddr, static_cast<uint8_t>(6)) != 6) return false;
+
+    uint8_t gesture = _wire->read();
+    uint8_t td_stat = _wire->read();
+    uint8_t x_msb   = _wire->read();
+    uint8_t x_lsb   = _wire->read();
+    uint8_t y_msb   = _wire->read();
+    uint8_t y_lsb   = _wire->read();
+
+    uint8_t count = td_stat & 0x0F;
+    if (count > 0 && count <= 2) {
+        *touched = true;
+        int16_t rawX = ((x_msb & 0x0F) << 8) | x_lsb;
+        int16_t rawY = ((y_msb & 0x0F) << 8) | y_lsb;
+
+        // Chuyển đổi tọa độ từ tấm nền dọc 240x320 sang màn hình ngang 320x240
+        *x = rawY;
+        *y = 239 - rawX;
+    }
+
+    // Nhận diện cử chỉ phần cứng của FT6336: 0x14=Move Right, 0x1C=Move Left
+    if (gesture == 0x14) {
+        *hwGesture = TouchGesture::SWIPE_RIGHT;
+    } else if (gesture == 0x1C) {
+        *hwGesture = TouchGesture::SWIPE_LEFT;
+    }
+
+    return true;
+}
+
+bool TouchManager::readCST816(bool* touched, int16_t* x, int16_t* y, TouchGesture* hwGesture) {
+    *touched = false;
+    *hwGesture = TouchGesture::NONE;
+
+    _wire->beginTransmission(_touchAddr);
+    _wire->write(0x01);
+    if (_wire->endTransmission() != 0) return false;
+
+    if (_wire->requestFrom(_touchAddr, static_cast<uint8_t>(6)) != 6) return false;
+
+    uint8_t gesture = _wire->read();
+    uint8_t points  = _wire->read();
+    uint8_t x_msb   = _wire->read();
+    uint8_t x_lsb   = _wire->read();
+    uint8_t y_msb   = _wire->read();
+    uint8_t y_lsb   = _wire->read();
+
+    if (points > 0) {
+        *touched = true;
+        int16_t rawX = ((x_msb & 0x0F) << 8) | x_lsb;
+        int16_t rawY = ((y_msb & 0x0F) << 8) | y_lsb;
+        *x = rawY;
+        *y = 239 - rawX;
+    }
+
+    // CST816: 0x03=Swipe Left, 0x04=Swipe Right, 0x05=Click/Tap
+    if (gesture == 0x03) {
+        *hwGesture = TouchGesture::SWIPE_LEFT;
+    } else if (gesture == 0x04) {
+        *hwGesture = TouchGesture::SWIPE_RIGHT;
+    } else if (gesture == 0x05) {
+        *hwGesture = TouchGesture::TAP;
+    }
+
+    return true;
+}
+
+bool TouchManager::getTouchPoint(int16_t* x, int16_t* y) {
+    if (!_isAvailable) return false;
+    bool touched = false;
+    TouchGesture hwG = TouchGesture::NONE;
+
+    if (_chipType == TouchChipType::FT6X36) {
+        readFT6x36(&touched, x, y, &hwG);
+    } else if (_chipType == TouchChipType::CST816) {
+        readCST816(&touched, x, y, &hwG);
+    }
+    return touched;
+}
+
+TouchGesture TouchManager::detectGesture() {
+    if (!_isAvailable) return TouchGesture::NONE;
+
+    unsigned long now = millis();
+    // Giới hạn tần số đọc I2C Touch ở mức 20Hz (50ms/lần) để tối ưu băng thông I2C cho Bio Sensor Hub
+    if (now - _lastPollTime < 50) return TouchGesture::NONE;
+    _lastPollTime = now;
+
+    bool touched = false;
+    int16_t x = 0, y = 0;
+    TouchGesture hwGesture = TouchGesture::NONE;
+
+    if (_chipType == TouchChipType::FT6X36) {
+        if (!readFT6x36(&touched, &x, &y, &hwGesture)) return TouchGesture::NONE;
+    } else if (_chipType == TouchChipType::CST816) {
+        if (!readCST816(&touched, &x, &y, &hwGesture)) return TouchGesture::NONE;
+    } else {
+        return TouchGesture::NONE;
+    }
+
+    // Nếu chip cảm ứng tự nhận diện được cử chỉ phần cứng
+    if (hwGesture != TouchGesture::NONE) {
+        _isTouchDown = false;
+        return hwGesture;
+    }
+
+    // Bộ nhận diện cử chỉ phần mềm (Software Gesture State Machine)
+    // 1. Bắt đầu chạm (Touch Down)
+    if (touched && !_isTouchDown) {
+        _isTouchDown = true;
+        _startX = x;
+        _startY = y;
+        _currentX = x;
+        _currentY = y;
+        _startTime = now;
+        return TouchGesture::NONE;
+    }
+
+    // 2. Đang rê ngón tay (Touch Move)
+    if (touched && _isTouchDown) {
+        _currentX = x;
+        _currentY = y;
+        return TouchGesture::NONE;
+    }
+
+    // 3. Nhấc ngón tay (Touch Release)
+    if (!touched && _isTouchDown) {
+        _isTouchDown = false;
+        unsigned long duration = now - _startTime;
+        int16_t deltaX = _currentX - _startX;
+        int16_t deltaY = _currentY - _startY;
+
+        if (duration >= 30 && duration <= SWIPE_MAX_TIME_MS) {
+            int16_t absX = abs(deltaX);
+            int16_t absY = abs(deltaY);
+
+            // Vuốt ngang dứt khoát
+            if (absX >= SWIPE_MIN_DISTANCE_PX && absX > (absY * 1.1f)) {
+                if (deltaX < 0) {
+                    return TouchGesture::SWIPE_LEFT;
+                } else {
+                    return TouchGesture::SWIPE_RIGHT;
+                }
+            } else if (absX < 15 && absY < 15 && duration < 350) {
+                return TouchGesture::TAP;
+            }
+        }
+    }
+
+    return TouchGesture::NONE;
+}

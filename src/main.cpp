@@ -1,326 +1,231 @@
 #include <Arduino.h>
-#include <Wire.h>
-#include <SPI.h>
-#include <RTClib.h>
-#include <SparkFun_Bio_Sensor_Hub_Library.h>
-#define LGFX_USE_V1
-#include <LovyanGFX.hpp>
+#include "config.h"
+#include "types.h"
+#include "sensors/sensor_manager.h"
+#include "algorithms/ews_engine.h"
+#include "ui/display_manager.h"
+#include "ui/touch_manager.h"
+#include "storage/storage_manager.h"
+#include "ble/ble_manager.h"
 
 // =============================================================================
-// 1. CẤU HÌNH PHẦN CỨNG MÀN HÌNH ES3C28P (LOVYANGFX)
+// KHỞI TẠO CÁC MODULE KIẾN TRÚC PHÂN TẦNG (LAYERED ARCHITECTURE)
 // =============================================================================
-class LGFX : public lgfx::LGFX_Device {
-  lgfx::Panel_ILI9341 _panel_instance;
-  lgfx::Bus_SPI       _bus_instance;
-  lgfx::Light_PWM     _light_instance;
+SensorManager  sensorManager;
+DisplayManager displayManager;
+TouchManager   touchManager;
+StorageManager storageManager;
+BleManager     bleManager;
 
-public:
-  LGFX(void) {
-    {
-      auto cfg = _bus_instance.config();
-      cfg.spi_host = SPI2_HOST;
-      cfg.spi_mode = 0;
-      cfg.freq_write = 40000000;
-      cfg.pin_sclk = 12;
-      cfg.pin_mosi = 11;
-      cfg.pin_miso = 13;
-      cfg.pin_dc   = 46;
-      _bus_instance.config(cfg);
-      _panel_instance.setBus(&_bus_instance);
+unsigned long lastSampleTime           = 0;
+unsigned long lastStorageSaveTime      = 0;
+unsigned long lastButtonPressTime      = 0;
+unsigned long lastScreenAutoSwitchTime = 0;
+
+// Bộ nhớ đệm đọc lịch sử hiển thị
+VitalPacket recentRecordsBuffer[4];
+size_t      recentRecordsCount = 0;
+
+// =============================================================================
+// XỬ LÝ CỬ CHỈ CẢM ỨNG VUỐT MÀN HÌNH (TOUCH SWIPE GESTURE HANDLER)
+// =============================================================================
+void handleTouchGestures() {
+    TouchGesture gesture = touchManager.detectGesture();
+    if (gesture == TouchGesture::NONE) return;
+
+    lastScreenAutoSwitchTime = millis(); // Hoãn chuyển trang tự động khi có tương tác chạm
+
+    if (gesture == TouchGesture::SWIPE_LEFT) {
+        // Vuốt từ phải sang trái (Swipe Left) -> Chuyển sang Màn hình 2 (Lịch sử & Bộ nhớ)
+        if (displayManager.getScreenMode() != ScreenMode::HISTORY_STORAGE) {
+            displayManager.setScreenMode(ScreenMode::HISTORY_STORAGE);
+            Serial.println("[TOUCH] Swipe Left detected -> Switched to History & Storage Screen.");
+        }
+    } else if (gesture == TouchGesture::SWIPE_RIGHT) {
+        // Vuốt từ trái sang phải (Swipe Right) -> Chuyển về Màn hình 1 (Live Vital Dashboard)
+        if (displayManager.getScreenMode() != ScreenMode::LIVE_DASHBOARD) {
+            displayManager.setScreenMode(ScreenMode::LIVE_DASHBOARD);
+            Serial.println("[TOUCH] Swipe Right detected -> Switched to Live Vital Dashboard.");
+        }
+    } else if (gesture == TouchGesture::TAP) {
+        // Chạm nhẹ (Tap) -> Chuyển đổi qua lại giữa 2 màn hình
+        displayManager.toggleScreenMode();
+        Serial.println("[TOUCH] Screen Tap detected -> Toggled Screen.");
     }
-    {
-      auto cfg = _panel_instance.config();
-      cfg.pin_cs           = 10;
-      cfg.pin_rst          = -1;
-      cfg.panel_width      = 240;
-      cfg.panel_height     = 320;
-      cfg.offset_x         = 0;
-      cfg.offset_y         = 0;
-      cfg.rgb_order        = false;
-      cfg.invert           = true;
-      cfg.bus_shared       = false;
-      _panel_instance.config(cfg);
+}
+
+// =============================================================================
+// XỬ LÝ NÚT BẤM DỰ PHÒNG & TỰ ĐỘNG CHUYỂN TRANG (BUTTON & AUTO CAROUSEL)
+// =============================================================================
+void handleNavigationControls() {
+    unsigned long now = millis();
+
+    // 1. Xử lý nút BOOT (GPIO 0): Nhấn nhả ngắn (<1.5s) -> Đổi màn hình, Nhấn giữ (>1.5s) -> Cứu hộ / Reset cảm biến quang học
+    static uint32_t bootPressStartTime = 0;
+    static bool bootHandledLongPress = false;
+
+    bool bootDown = (digitalRead(BTN_BOOT_PIN) == LOW);
+    if (bootDown) {
+        if (bootPressStartTime == 0) {
+            bootPressStartTime = now;
+            bootHandledLongPress = false;
+        } else if (!bootHandledLongPress && (now - bootPressStartTime >= 1500)) {
+            bootHandledLongPress = true;
+            Serial.println("[BUTTON] BOOT button held for 1.5s -> Triggering Bio Hub Emergency Re-init...");
+            sensorManager.reinitBioHub();
+        }
+    } else {
+        if (bootPressStartTime > 0) {
+            if (!bootHandledLongPress && (now - bootPressStartTime >= 50)) {
+                lastScreenAutoSwitchTime = now;
+                displayManager.toggleScreenMode();
+                Serial.printf("[BUTTON] BOOT pressed -> Toggled to: %s\n", 
+                              (displayManager.getScreenMode() == ScreenMode::LIVE_DASHBOARD) ? "LIVE DASHBOARD" : "HISTORY & STORAGE");
+            }
+            bootPressStartTime = 0;
+            bootHandledLongPress = false;
+        }
     }
-    {
-      auto cfg = _light_instance.config();
-      cfg.pin_bl = 45;
-      cfg.invert = false;
-      cfg.freq   = 44100;
-      cfg.pwm_channel = 7;
-      _light_instance.config(cfg);
-      _panel_instance.setLight(&_light_instance);
+
+    // Nút đổi trang phụ (GPIO 7)
+    if (digitalRead(BTN_PAGE_PIN) == LOW && (now - lastButtonPressTime >= BTN_DEBOUNCE_MS)) {
+        lastButtonPressTime = now;
+        lastScreenAutoSwitchTime = now;
+        displayManager.toggleScreenMode();
+        Serial.printf("[BUTTON] Page button pressed -> Toggled to: %s\n", 
+                      (displayManager.getScreenMode() == ScreenMode::LIVE_DASHBOARD) ? "LIVE DASHBOARD" : "HISTORY & STORAGE");
     }
-    setPanel(&_panel_instance);
-  }
-};
 
-LGFX tft;
-
-// =============================================================================
-// 2. ĐỊNH NGHĨA I2C & THÔNG SỐ LÂM SÀNG
-// =============================================================================
-#define I2C_SDA_PIN            16
-#define I2C_SCL_PIN            15
-#define MAX30205_ADDR          0x48
-#define MAX30205_TEMP_REG      0x00
-
-#define TEMP_OFFSET            4.7f
-#define SKIN_DETECT_THRESHOLD  30.0f
-#define FILTER_ALPHA           0.25f
-
-// Bảng màu y tế 16-bit
-#define COLOR_BG               0x0000
-#define COLOR_HEADER           0x10A2
-#define COLOR_CARD_BG          0x18E3
-#define COLOR_CARD_BORDER      0x31A6
-#define COLOR_TEXT_DIM         0x8410
-#define COLOR_HR               0xF986  // Đỏ tươi
-#define COLOR_SPO2             0x06FD  // Xanh lơ
-#define COLOR_TEMP             0xFD60  // Vàng cam
-#define COLOR_SAFE             0x1D83  // Xanh lá
-#define COLOR_WARN             0xFD60  // Cam vàng
-#define COLOR_ALERT            0xF800  // Đỏ báo động
-
-RTC_DS3231 rtc;
-SparkFun_Bio_Sensor_Hub bioHub(-1, -1);
-bioData body;
-
-float filteredSkinTemp = 0.0f;
-bool isTempInitialized = false;
-int lastValidHR = 0;
-int lastValidSpO2 = 0;
-int lastValidConf = 0;
-unsigned long lastValidOpticalTime = 0;
-unsigned long lastUiUpdateTime = 0;
-
-float readRawMAX30205() {
-  Wire.beginTransmission(MAX30205_ADDR);
-  Wire.write(MAX30205_TEMP_REG);
-  if (Wire.endTransmission() != 0) return -999.0f;
-
-  Wire.requestFrom(MAX30205_ADDR, 2);
-  if (Wire.available() == 2) {
-    uint8_t msb = Wire.read();
-    uint8_t lsb = Wire.read();
-    int16_t raw = (int16_t)((msb << 8) | lsb);
-    return (float)raw * 0.00390625f;
-  }
-  return -999.0f;
-}
-
-float applyTempEMA(float rawTemp) {
-  if (!isTempInitialized) {
-    filteredSkinTemp = rawTemp;
-    isTempInitialized = true;
-  } else {
-    filteredSkinTemp = (FILTER_ALPHA * rawTemp) + ((1.0f - FILTER_ALPHA) * filteredSkinTemp);
-  }
-  return filteredSkinTemp;
-}
-
-// Bảng điểm EWS chuẩn sinh lý thực tế
-int calculateEWS(int hr, int spo2, float coreTemp) {
-  if (hr == 0 || spo2 == 0 || coreTemp <= 30.0f) return 0;
-  int score = 0;
-
-  // Nhịp tim: dải nghỉ ngơi 60 - 100 bpm là bình thường
-  if (hr < 40 || hr > 130) score += 3;
-  else if (hr >= 115) score += 2;
-  else if (hr <= 50 || hr >= 101) score += 1;
-
-  // Độ bão hòa Oxy máu
-  if (spo2 <= 91) score += 3;
-  else if (spo2 <= 93) score += 2;
-  else if (spo2 <= 95) score += 1;
-
-  // Thân nhiệt lõi
-  if (coreTemp >= 39.1f || coreTemp <= 35.0f) score += 3;
-  else if (coreTemp >= 38.1f) score += 1;
-
-  return score;
+    // 2. Tự động luân phiên màn hình (Auto Carousel sau 15 giây nếu không có tương tác)
+    if (now - lastScreenAutoSwitchTime >= AUTO_CAROUSEL_MS) {
+        lastScreenAutoSwitchTime = now;
+        displayManager.toggleScreenMode();
+        Serial.printf("[AUTO-CAROUSEL] Switched screen to: %s\n",
+                      (displayManager.getScreenMode() == ScreenMode::LIVE_DASHBOARD) ? "LIVE DASHBOARD" : "HISTORY & STORAGE");
+    }
 }
 
 // =============================================================================
-// 3. VẼ KHUNG GIAO DIỆN TĨNH (320 x 240)
-// =============================================================================
-void drawStaticLayout() {
-  tft.fillScreen(COLOR_BG);
-
-  // 1. Header Bar
-  tft.fillRect(0, 0, 320, 26, COLOR_HEADER);
-  tft.drawFastHLine(0, 26, 320, COLOR_CARD_BORDER);
-
-  // 2. Ba Card thông số (Mỗi card rộng 98px, cách nhau 6px)
-  // Tâm Card 1 = 55, Tâm Card 2 = 160, Tâm Card 3 = 265
-  tft.setTextDatum(textdatum_t::middle_center);
-
-  // Card 1: Nhịp tim (x=6, w=98)
-  tft.fillRoundRect(6, 32, 98, 110, 6, COLOR_CARD_BG);
-  tft.drawRoundRect(6, 32, 98, 110, 6, COLOR_CARD_BORDER);
-  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_BG);
-  tft.drawString("NHIP TIM", 55, 44, 2);
-  tft.setTextColor(COLOR_HR, COLOR_CARD_BG);
-  tft.drawString("bpm", 55, 126, 2);
-
-  // Card 2: SpO2 (x=110, w=100)
-  tft.fillRoundRect(110, 32, 100, 110, 6, COLOR_CARD_BG);
-  tft.drawRoundRect(110, 32, 100, 110, 6, COLOR_CARD_BORDER);
-  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_BG);
-  tft.drawString("OXY MAU", 160, 44, 2);
-  tft.setTextColor(COLOR_SPO2, COLOR_CARD_BG);
-  tft.drawString("% SpO2", 160, 126, 2);
-
-  // Card 3: Thân nhiệt (x=216, w=98)
-  tft.fillRoundRect(216, 32, 98, 110, 6, COLOR_CARD_BG);
-  tft.drawRoundRect(216, 32, 98, 110, 6, COLOR_CARD_BORDER);
-  tft.setTextColor(COLOR_TEXT_DIM, COLOR_CARD_BG);
-  tft.drawString("THAN NHIET", 265, 44, 2);
-  tft.setTextColor(COLOR_TEMP, COLOR_CARD_BG);
-  tft.drawString("`C", 265, 126, 2);
-}
-
-// =============================================================================
-// 4. CẬP NHẬT DỮ LIỆU ĐỘNG (CĂN GIỮA TUYỆT ĐỐI - KHÔNG TRÀN VIỀN)
-// =============================================================================
-void updateDynamicData(DateTime now, int hr, int spo2, int conf, float coreTemp) {
-  // 1. Cập nhật Header
-  tft.setTextDatum(textdatum_t::middle_left);
-  char timeBuf[40];
-  snprintf(timeBuf, sizeof(timeBuf), "%02d:%02d:%02d  |  IoMT Bedside Monitor", now.hour(), now.minute(), now.second());
-  tft.setTextColor(TFT_WHITE, COLOR_HEADER);
-  tft.drawString(timeBuf, 12, 13, 2);
-
-  // Chuyển sang chế độ căn giữa tâm (middle_center) cho tất cả các số
-  tft.setTextDatum(textdatum_t::middle_center);
-
-  // 2. Nhịp tim (Tâm x=55, y=82)
-  tft.fillRect(10, 56, 90, 52, COLOR_CARD_BG);
-  tft.setTextColor(COLOR_HR, COLOR_CARD_BG);
-  if (hr > 0) {
-    char hrBuf[8];
-    snprintf(hrBuf, sizeof(hrBuf), "%d", hr);
-    tft.drawString(hrBuf, 55, 82, 6);
-  } else {
-    tft.drawString("--", 55, 82, 6);
-  }
-
-  // 3. SpO2 (Tâm x=160, y=82)
-  tft.fillRect(114, 56, 92, 52, COLOR_CARD_BG);
-  tft.setTextColor(COLOR_SPO2, COLOR_CARD_BG);
-  if (spo2 > 0) {
-    char spo2Buf[8];
-    snprintf(spo2Buf, sizeof(spo2Buf), "%d", spo2);
-    tft.drawString(spo2Buf, 160, 82, 6);
-  } else {
-    tft.drawString("--", 160, 82, 6);
-  }
-
-  // 4. Thân nhiệt (Tâm x=265, y=82) - Dùng Font 4 để không bao giờ bị tràn số
-  tft.fillRect(220, 56, 90, 52, COLOR_CARD_BG);
-  tft.setTextColor(COLOR_TEMP, COLOR_CARD_BG);
-  if (coreTemp >= SKIN_DETECT_THRESHOLD) {
-    char tempBuf[10];
-    snprintf(tempBuf, sizeof(tempBuf), "%.1f", coreTemp);
-    tft.drawString(tempBuf, 265, 82, 4);
-  } else {
-    tft.drawString("--.-", 265, 82, 4);
-  }
-
-  // 5. Khung cảnh báo EWS (Xóa sạch toàn bộ dải ngang trước khi vẽ để tránh lọt màu)
-  int ews = calculateEWS(hr, spo2, coreTemp);
-  tft.fillRect(0, 148, 320, 92, COLOR_BG); // Quét sạch nền đen triệt để
-
-  if (hr == 0 && coreTemp < SKIN_DETECT_THRESHOLD) {
-    tft.fillRoundRect(6, 150, 308, 84, 6, 0x2124);
-    tft.setTextColor(COLOR_TEXT_DIM, 0x2124);
-    tft.drawString("CHO TIEP XUC BENH NHAN", 160, 178, 4);
-    tft.drawString("Dat nhe dau ngon tay vao mat cam bien", 160, 208, 2);
-  } else if (ews >= 3) {
-    tft.fillRoundRect(6, 150, 308, 84, 6, COLOR_ALERT);
-    tft.setTextColor(TFT_WHITE, COLOR_ALERT);
-    tft.drawString("CANH BAO NGUY HIEM!", 160, 178, 4);
-    tft.drawString("Chi so bat thuong  |  Diem EWS: 3+", 160, 208, 2);
-  } else if (ews >= 1) {
-    tft.fillRoundRect(6, 150, 308, 84, 6, COLOR_WARN);
-    tft.setTextColor(TFT_BLACK, COLOR_WARN);
-    tft.drawString("CAN THEO DOI", 160, 178, 4);
-    tft.drawString("Giao dong sinh ton  |  Diem EWS: 1-2", 160, 208, 2);
-  } else {
-    tft.fillRoundRect(6, 150, 308, 84, 6, COLOR_SAFE);
-    tft.setTextColor(TFT_WHITE, COLOR_SAFE);
-    tft.drawString("TINH TRANG ON DINH", 160, 178, 4);
-    tft.drawString("Diem EWS: 0  |  Chi so hoan toan binh thuong", 160, 208, 2);
-  }
-}
-
-// =============================================================================
-// 5. KHỞI TẠO HỆ THỐNG
+// THIẾT LẬP HỆ THỐNG (SYSTEM SETUP)
 // =============================================================================
 void setup() {
-  Serial.begin(115200);
-  delay(1500);
+    Serial.begin(115200);
+    delay(1500);
 
-  // 1. Khởi tạo màn hình xoay ngang
-  tft.init();
-  tft.setBrightness(255);
-  tft.setRotation(1);
-  drawStaticLayout();
+    Serial.println("\n=======================================================");
+    Serial.println("  VITALCARE NODE - IoMT Bedside & Wearable Monitor     ");
+    Serial.println("  ESP32-S3 Firmware (BLE Sync, Store & Forward)        ");
+    Serial.println("=======================================================");
 
-  // 2. Khởi tạo I2C cho toàn bộ cảm biến
-  Wire.setPins(I2C_SDA_PIN, I2C_SCL_PIN);
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
-  Wire.setTimeOut(1000);
-  delay(300);
+    // 1. Cấu hình các chân nút bấm chuyển trang dự phòng
+    pinMode(BTN_PAGE_PIN, INPUT_PULLUP);
+    pinMode(BTN_BOOT_PIN, INPUT_PULLUP);
 
-  // 3. Khởi tạo RTC DS3231
-  rtc.begin(&Wire);
+    // 2. Khởi tạo màn hình TFT LovyanGFX (Thuần túy SPI, hoàn toàn không can thiệp I2C)
+    if (displayManager.begin()) {
+        Serial.println("[INIT] DisplayManager: TFT 320x240 initialized via SPI.");
+    } else {
+        Serial.println("[ERR]  DisplayManager: Initialization failed!");
+    }
 
-  // 4. Khởi tạo Sensor Hub MAX32664
-  bioHub.begin(Wire);
-  Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, 100000);
-  delay(200);
-  bioHub.configBpm(MODE_ONE);
+    // 3. Khởi tạo Bus I2C và các cảm biến y tế (MAX30205, SEN-15219, RTC DS3231)
+    if (sensorManager.begin()) {
+        Serial.println("[INIT] SensorManager: I2C medical peripherals online.");
+    } else {
+        Serial.println("[WARN] SensorManager: Peripheral initialization warning.");
+    }
 
-  Serial.println("[OK] He thong Dashboard ngang da toi uu!");
+    // 4. Khởi tạo cảm ứng an toàn qua Wire (tự động phát hiện FT6336/CST816 mà không làm treo bus)
+    touchManager.begin(&Wire);
+
+    // 5. Khởi tạo hệ thống tệp lưu trữ Flash LittleFS với Auto-Purge FIFO
+    if (storageManager.begin(true)) {
+        Serial.println("[INIT] StorageManager: LittleFS storage ready.");
+    } else {
+        Serial.println("[WARN] StorageManager: LittleFS mount warning.");
+    }
+
+    // 6. Khởi tạo Bluetooth Low Energy (GATT Server cho iOS / nRF Connect)
+    bleManager.setStorageManager(&storageManager);
+    bleManager.setTimeSyncCallback([](uint32_t unixTime) {
+        sensorManager.setTime(unixTime);
+    });
+    if (bleManager.begin()) {
+        Serial.println("[INIT] BleManager: BLE GATT Server online (VitalCare-Node).");
+    } else {
+        Serial.println("[ERR]  BleManager: BLE init failed!");
+    }
+
+    lastScreenAutoSwitchTime = millis();
+    Serial.println("[OK] System Ready. Starting telemetry and navigation loop...\n");
 }
 
 // =============================================================================
-// 6. VÒNG LẶP CHÍNH
+// VÒNG LẶP ĐIỀU PHỐI CHÍNH (MAIN DISPATCH LOOP)
 // =============================================================================
 void loop() {
-  body = bioHub.readBpm();
+    // 1. Polling tần số cao (~50Hz) để thuật toán quang học khóa nhịp liên tục
+    sensorManager.update();
 
-  // Bộ lọc Sample & Hold
-  if (body.status == 3 && body.confidence >= 70 && body.heartRate > 30) {
-    lastValidHR = body.heartRate;
-    lastValidConf = body.confidence;
-    if (body.oxygen >= 75 && body.oxygen <= 100) {
-      lastValidSpO2 = body.oxygen;
+    // 2. Quét cử chỉ cảm ứng vuốt màn hình (an toàn qua Wire I2C, non-blocking)
+    handleTouchGestures();
+
+    // 3. Quét nút bấm vật lý dự phòng & Tự động đổi màn hình (Auto-Carousel)
+    handleNavigationControls();
+
+    // 4. Xử lý tác vụ nền Bluetooth BLE (tự động kết nối lại, truyền tải lịch sử)
+    bleManager.update();
+
+    // 5. Chu kỳ 1Hz (1000ms): Thu thập sinh hiệu, tính EWS và refresh giao diện
+    unsigned long currentMillis = millis();
+    if (currentMillis - lastSampleTime >= UI_UPDATE_INTERVAL_MS) {
+        lastSampleTime = currentMillis;
+
+        // Lấy snapshot dữ liệu sinh tồn và thời gian thực
+        SensorData vitalData = sensorManager.getLatestData();
+        DateTime now = sensorManager.getCurrentTime();
+
+        // Đánh giá cảnh báo sớm lâm sàng (Early Warning Score Engine)
+        EWSResult ews = EWSEngine::evaluate(vitalData.heartRate, vitalData.spO2, vitalData.coreTemp);
+
+        // Đóng gói gói tin chuẩn nhị phân 10 bytes
+        VitalPacket packet = sensorManager.createPacket(vitalData, ews.score, ews.level);
+
+        // Đồng bộ trạng thái Bluetooth lên thanh tiêu đề màn hình
+        displayManager.setBleConnected(bleManager.isConnected());
+
+        // Bắn gói tin sinh tồn 10 bytes qua BLE Notify nếu có thiết bị kết nối
+        if (bleManager.isConnected()) {
+            bleManager.sendLivePacket(packet);
+        }
+
+        // Lưu trữ Flash LittleFS thông minh (Chỉ lưu khi phát hiện tiếp xúc bệnh nhân)
+        if (vitalData.fingerDetected || vitalData.heartRate > 0) {
+            uint32_t saveInterval = (ews.score >= 1) ? STORAGE_INTERVAL_ALERT : STORAGE_INTERVAL_NORMAL;
+            if (currentMillis - lastStorageSaveTime >= saveInterval) {
+                lastStorageSaveTime = currentMillis;
+                storageManager.saveRecord(packet);
+            }
+        }
+
+        // Cập nhật giao diện theo chế độ màn hình đang kích hoạt (State Caching & Anti-Ghosting)
+        if (displayManager.getScreenMode() == ScreenMode::LIVE_DASHBOARD) {
+            displayManager.update(now, vitalData, ews);
+        } else {
+            // Màn hình 2: Lịch sử & Bộ nhớ
+            recentRecordsCount = storageManager.getRecentRecords(recentRecordsBuffer, 4);
+            StorageStats stats = storageManager.getStats();
+            displayManager.updateHistoryScreen(now, stats, recentRecordsBuffer, recentRecordsCount);
+        }
+
+        // Xuất telemetry giám sát lâm sàng qua cổng nối tiếp (UART/USB CDC)
+        Serial.printf("[%02d:%02d:%02d] HR: %3d bpm | SpO2: %3d%% (Raw: %2d%%, Conf: %2d%%) | Temp: %4.1f C | EWS: %d | BLE: %s | Screen: %s\n",
+                      now.hour(), now.minute(), now.second(),
+                      vitalData.heartRate, vitalData.spO2, vitalData.rawSpO2, vitalData.confidence, vitalData.coreTemp,
+                      ews.score,
+                      bleManager.isConnected() ? "ON" : "--",
+                      (displayManager.getScreenMode() == ScreenMode::LIVE_DASHBOARD) ? "LIVE" : "HISTORY");
     }
-    lastValidOpticalTime = millis();
-  }
 
-  // Cập nhật giao diện đúng chu kỳ 1Hz (1 giây/lần)
-  if (millis() - lastUiUpdateTime >= 1000) {
-    lastUiUpdateTime = millis();
-
-    DateTime now = rtc.now();
-    float rawTemp = readRawMAX30205();
-    float coreTemp = (rawTemp > -900.0f) ? (applyTempEMA(rawTemp) + TEMP_OFFSET) : 0.0f;
-
-    // Timeout 3 giây mất tiếp xúc thì xóa số
-    int displayHR = 0;
-    int displaySpO2 = 0;
-    if (millis() - lastValidOpticalTime < 3000) {
-      displayHR = lastValidHR;
-      displaySpO2 = lastValidSpO2;
-    } else {
-      lastValidHR = 0;
-      lastValidSpO2 = 0;
-    }
-
-    updateDynamicData(now, displayHR, displaySpO2, lastValidConf, coreTemp);
-  }
-
-  delay(20);
+    delay(MAIN_LOOP_DELAY_MS);
 }
