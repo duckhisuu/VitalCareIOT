@@ -26,15 +26,15 @@ int EWSEngine::calculateTempScore(float coreTemp) {
     return 0;
 }
 
-EWSResult EWSEngine::evaluate(int hr, int spo2, float coreTemp) {
+EWSResult EWSEngine::evaluate(int hr, int spo2, float coreTemp, bool fingerDetected) {
     EWSResult result;
 
     // Trường hợp chưa phát hiện bệnh nhân (chưa đặt tay hoặc rời tay khỏi cảm biến)
-    if (hr == 0 && coreTemp < SKIN_DETECT_THRESHOLD_C) {
+    if (!fingerDetected || (hr == 0 && spo2 == 0)) {
         result.score = 0;
         result.level = AlertLevel::NO_PATIENT;
-        result.statusTitle = "CHO TIEP XUC BENH NHAN";
-        result.statusDesc = "Dat nhe dau ngon tay vao mat cam bien";
+        result.statusTitle = "CHỜ TIẾP XÚC DA";
+        result.statusDesc = "Đặt nhẹ đầu ngón tay vào mắt cảm biến";
         result.statusColor = MedicalColors::STANDBY;
         result.textColor = MedicalColors::TEXT_DIM;
         return result;
@@ -50,20 +50,20 @@ EWSResult EWSEngine::evaluate(int hr, int spo2, float coreTemp) {
     // Phân cấp mức độ nguy cơ lâm sàng
     if (result.score >= 3) {
         result.level = AlertLevel::CRITICAL;
-        result.statusTitle = "CANH BAO NGUY HIEM!";
-        result.statusDesc = "Chi so bat thuong  |  Diem EWS: 3+";
+        result.statusTitle = "CẢNH BÁO NGUY HIỂM!";
+        result.statusDesc = "Chỉ số bất thường  |  Điểm EWS: 3+";
         result.statusColor = MedicalColors::ALERT;
         result.textColor = MedicalColors::TEXT_WHITE;
     } else if (result.score >= 1) {
         result.level = AlertLevel::WARNING;
-        result.statusTitle = "CAN THEO DOI";
-        result.statusDesc = "Giao dong sinh ton  |  Diem EWS: 1-2";
+        result.statusTitle = "CẦN THEO DÕI";
+        result.statusDesc = "Dao động sinh tồn  |  Điểm EWS: 1-2";
         result.statusColor = MedicalColors::WARN;
         result.textColor = MedicalColors::TEXT_BLACK;
     } else {
         result.level = AlertLevel::NORMAL;
-        result.statusTitle = "TINH TRANG ON DINH";
-        result.statusDesc = "Diem EWS: 0  |  Chi so hoan toan binh thuong";
+        result.statusTitle = "TÌNH TRẠNG ỔN ĐỊNH";
+        result.statusDesc = "Điểm EWS: 0  |  Chỉ số hoàn toàn bình thường";
         result.statusColor = MedicalColors::SAFE;
         result.textColor = MedicalColors::TEXT_WHITE;
     }

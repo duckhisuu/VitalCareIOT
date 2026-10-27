@@ -157,10 +157,11 @@ bool StorageManager::saveRecord(const VitalPacket& packet) {
     return false;
 }
 
-size_t StorageManager::getRecentRecords(VitalPacket* buffer, size_t maxCount) {
+size_t StorageManager::getRecentRecords(VitalPacket* buffer, size_t maxCount, size_t offset) {
     if (!_fsReady || buffer == nullptr || maxCount == 0) return 0;
 
     size_t recordsCollected = 0;
+    size_t skipped = 0;
     uint32_t fileIdx = _currentFileIndex;
 
     // Đọc lùi từ block file mới nhất trở về trước
@@ -171,15 +172,14 @@ size_t StorageManager::getRecentRecords(VitalPacket* buffer, size_t maxCount) {
             if (f) {
                 size_t numInFile = f.size() / sizeof(VitalPacket);
                 if (numInFile > 0) {
-                    size_t needed = maxCount - recordsCollected;
-                    size_t readCount = (numInFile >= needed) ? needed : numInFile;
-                    size_t startRecord = numInFile - readCount;
-
-                    f.seek(startRecord * sizeof(VitalPacket));
-                    for (size_t i = 0; i < readCount; i++) {
+                    for (int i = static_cast<int>(numInFile) - 1; i >= 0 && recordsCollected < maxCount; i--) {
+                        if (skipped < offset) {
+                            skipped++;
+                            continue;
+                        }
+                        f.seek(i * sizeof(VitalPacket));
                         VitalPacket pkt;
                         if (f.read(reinterpret_cast<uint8_t*>(&pkt), sizeof(VitalPacket)) == sizeof(VitalPacket)) {
-                            // Đặt vào buffer theo thứ tự mới nhất nằm trước
                             buffer[recordsCollected++] = pkt;
                         }
                     }

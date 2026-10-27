@@ -52,6 +52,16 @@ public:
      */
     bool getTouchPoint(int16_t* x, int16_t* y);
 
+    /**
+     * @brief Lấy tọa độ điểm chạm Tap gần nhất
+     */
+    bool getLastTapPoint(int16_t* x, int16_t* y) const {
+        if (!x || !y) return false;
+        *x = _startX;
+        *y = _startY;
+        return true;
+    }
+
 private:
     TwoWire*      _wire;
     bool          _isAvailable;

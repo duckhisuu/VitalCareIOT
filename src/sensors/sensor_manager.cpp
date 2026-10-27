@@ -1,4 +1,6 @@
 #include "sensor_manager.h"
+#include <sys/time.h>
+#include <time.h>
 
 SensorManager::SensorManager()
     : _bioHub(BIO_RESET_PIN, BIO_MFIO_PIN),
@@ -11,6 +13,7 @@ SensorManager::SensorManager()
       _lastValidOpticalTime(0),
       _lastBioHubPollTime(0),
       _rtcReady(false),
+      _timeSynced(false),
       _bioHubReady(false),
       _bioHubConnected(false),
       _consecutiveI2CErrors(0),
@@ -142,15 +145,49 @@ bool SensorManager::begin() {
         Serial.printf("--- Scan Complete: %d device(s) responding ---\n\n", found);
     }
 
-    // 3. Khởi tạo đồng hồ thời gian thực RTC DS3231
+    // 3. Khởi tạo đồng hồ thời gian thực RTC (Hardware DS3231 + ESP32 Internal System Clock)
+    DateTime compileTime(F(__DATE__), F(__TIME__));
+    struct timeval tvInit = { static_cast<time_t>(compileTime.unixtime()), 0 };
+    settimeofday(&tvInit, nullptr); // Thiết lập đồng hồ hệ thống ESP32 ban đầu theo mốc compile time
+
     _rtcReady = _rtc.begin(&Wire);
     if (!_rtcReady) {
-        Serial.println("[WARN] DS3231 RTC not found or uninitialized on I2C bus.");
+        Serial.println("[TIME] Hardware RTC DS3231 not detected on I2C bus.");
+        Serial.printf("[TIME] Running ESP32 High-Precision Internal Clock (Initial base: %04d-%02d-%02d %02d:%02d:%02d)\n",
+                      compileTime.year(), compileTime.month(), compileTime.day(),
+                      compileTime.hour(), compileTime.minute(), compileTime.second());
     } else {
         Serial.println("[OK] DS3231 RTC initialized.");
+        DateTime nowRtc = _rtc.now();
+        // Kiểm tra năm hợp lệ (nếu RTC có pin lưu điện và đang chạy chuẩn: năm 2024 - 2035)
+        if (nowRtc.year() >= 2024 && nowRtc.year() <= 2035) {
+            struct timeval tvRtc = { static_cast<time_t>(nowRtc.unixtime()), 0 };
+            settimeofday(&tvRtc, nullptr); // Đồng bộ đồng hồ ESP32 theo RTC phần cứng
+            Serial.printf("[RTC] Hardware RTC Valid: %04d-%02d-%02d %02d:%02d:%02d -> ESP32 Clock Synced.\n",
+                          nowRtc.year(), nowRtc.month(), nowRtc.day(),
+                          nowRtc.hour(), nowRtc.minute(), nowRtc.second());
+        } else {
+            Serial.println("[RTC] Date uninitialized! Setting RTC date to compile timestamp...");
+            _rtc.adjust(compileTime);
+        }
     }
 
-    // 4. Khởi tạo Bio Sensor Hub SEN-15219 (MAX32664A + MAX30101)
+    // 4. Cấu hình & kiểm tra chẩn đoán cảm biến thân nhiệt MAX30205
+    Wire.beginTransmission(MAX30205_I2C_ADDR);
+    Wire.write(0x01); // Thanh ghi Configuration (0x01)
+    Wire.write(0x00); // 0x00: Chế độ đo liên tục (Continuous mode), thoát Shutdown
+    if (Wire.endTransmission() == 0) {
+        float testTemp = readRawMAX30205();
+        if (testTemp > -900.0f) {
+            Serial.printf("[OK] MAX30205 initialized: Initial skin temp = %.2f °C\n", testTemp);
+        } else {
+            Serial.println("[WARN] MAX30205 responded ACK but read error.");
+        }
+    } else {
+        Serial.println("[WARN] MAX30205 not responding at 0x48. Check A0/A1/A2 tied to GND & 3.3V power.");
+    }
+
+    // 5. Khởi tạo Bio Sensor Hub SEN-15219 (MAX32664A + MAX30101)
     if (pingI2C(BIO_HUB_I2C_ADDR)) {
         _bioHub.begin(Wire);
         delay(100);
@@ -172,11 +209,21 @@ bool SensorManager::begin() {
         _bioHubConnected = false;
     }
 
+    // 6. Khởi tạo bộ đo điện áp pin và quản lý nguồn qua ADC ESP32-S3
+    if (_batteryManager.begin()) {
+        Serial.printf("[OK] BatteryManager: ADC initialized on GPIO %d (Vbat = %.2fV, %d%%, CHG: %s)\n",
+                      BATTERY_ADC_PIN, _batteryManager.getVoltage(), _batteryManager.getPercentage(),
+                      _batteryManager.isCharging() ? "YES" : "NO");
+    }
+
     return (_rtcReady || _bioHubReady);
 }
 
 void SensorManager::update() {
     unsigned long now = millis();
+
+    // Luôn cập nhật trạng thái nguồn và pin LiPo độc lập với bus I2C
+    _batteryManager.update();
 
     // 1. Xử lý tự động kết nối lại khi tiếp xúc phần cứng được phục hồi
     if (!_bioHubConnected) {
@@ -263,26 +310,33 @@ float SensorManager::applyTempEMA(float rawTemp) {
 }
 
 DateTime SensorManager::getCurrentTime() {
-    if (_rtcReady) {
-        DateTime now = _rtc.now();
-        // Kiểm tra tính hợp lệ thực tế của dữ liệu RTC (tránh giá trị rác khi bus I2C lỗi)
-        if (now.hour() <= 23 && now.minute() <= 59 && now.second() <= 59 && now.year() >= 2024 && now.year() <= 2099) {
-            return now;
-        }
-    }
-    // Nếu RTC chưa sẵn sàng hoặc dữ liệu I2C bị lỗi, dùng thời gian giả lập từ millis()
-    uint32_t totalSec = millis() / 1000;
-    uint32_t sec = totalSec % 60;
-    uint32_t min = (totalSec / 60) % 60;
-    uint32_t hr = (totalSec / 3600) % 24;
-    return DateTime(2026, 10, 5, hr, min, sec);
+    time_t nowSec = time(nullptr);
+    return DateTime(static_cast<uint32_t>(nowSec));
 }
 
 void SensorManager::setTime(uint32_t unixTime) {
+    if (unixTime < 1700000000 || unixTime > 2100000000) {
+        Serial.printf("[TIME] Discarding invalid Unix timestamp: %u\n", unixTime);
+        return;
+    }
+
+    // 1. Cập nhật ngay lập tức đồng hồ hệ thống nội bộ của ESP32 (Microsecond precision)
+    struct timeval tv = { static_cast<time_t>(unixTime), 0 };
+    settimeofday(&tv, nullptr);
+    _timeSynced = true;
+
+    // 2. Nếu có chip RTC phần cứng (DS3231/DS1307), đồng bộ luôn vào phần cứng
     if (_rtcReady) {
         _rtc.adjust(DateTime(unixTime));
-        Serial.printf("[RTC] Clock successfully synchronized via BLE: Unix %u\n", unixTime);
     }
+
+    DateTime synced(unixTime);
+    Serial.println("\n========================================================");
+    Serial.printf("[TIME SYNC SUCCESS] >> %04d-%02d-%02d %02d:%02d:%02d (Unix: %u)\n",
+                  synced.year(), synced.month(), synced.day(),
+                  synced.hour(), synced.minute(), synced.second(),
+                  unixTime);
+    Serial.println("========================================================\n");
 }
 
 SensorData SensorManager::getLatestData() {
@@ -322,10 +376,13 @@ SensorData SensorManager::getLatestData() {
         data.fingerDetected = (data.rawSkinTemp >= SKIN_DETECT_THRESHOLD_C);
     }
 
+    // 3. Đọc dữ liệu trạng thái nguồn & pin LiPo mới nhất
+    data.battery = _batteryManager.getInfo();
+
     return data;
 }
 
-VitalPacket SensorManager::createPacket(const SensorData& data, uint8_t ewsScore, AlertLevel level) {
+VitalPacket SensorManager::createPacket(const SensorData& data, uint8_t ewsScore, AlertLevel level, bool isRealtime, bool isPeriodic) {
     VitalPacket pkt;
     pkt.timestamp = data.timestamp;
     pkt.heartRate = static_cast<uint8_t>(constrain(data.heartRate, 0, 255));
@@ -334,10 +391,15 @@ VitalPacket SensorManager::createPacket(const SensorData& data, uint8_t ewsScore
     pkt.ewsScore = ewsScore;
 
     uint8_t flags = 0;
-    if (data.fingerDetected) flags |= 0x01;
-    if (data.tempValid)      flags |= 0x02;
+    if (data.fingerDetected)     flags |= 0x01;
+    if (data.tempValid)          flags |= 0x02;
     flags |= ((static_cast<uint8_t>(level) & 0x03) << 2);
+    if (data.battery.isLow)      flags |= (1 << 4); // bit 4: Cảnh báo pin yếu
+    if (data.battery.isCharging) flags |= (1 << 5); // bit 5: Đang cắm sạc
+    if (isRealtime)              flags |= (1 << 6); // bit 6: Gửi real-time khi bất thường
+    if (isPeriodic)              flags |= (1 << 7); // bit 7: Gửi định kỳ 5 phút
     pkt.statusFlags = flags;
 
     return pkt;
 }
+

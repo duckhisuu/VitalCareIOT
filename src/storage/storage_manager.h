@@ -33,9 +33,10 @@ public:
      * @brief Lấy danh sách N bản ghi mới nhất (phục vụ hiển thị trên màn hình Lịch sử)
      * @param buffer Mảng chứa các bản ghi đọc được
      * @param maxCount Số lượng bản ghi tối đa cần lấy
+     * @param offset Số lượng bản ghi mới nhất cần bỏ qua (phục vụ phân trang cuộn)
      * @return Số lượng bản ghi thực tế đọc được
      */
-    size_t getRecentRecords(VitalPacket* buffer, size_t maxCount);
+    size_t getRecentRecords(VitalPacket* buffer, size_t maxCount, size_t offset = 0);
 
     /**
      * @brief Duyệt và xuất toàn bộ bản ghi lịch sử qua callback (phục vụ BLE Store-and-Forward sync)

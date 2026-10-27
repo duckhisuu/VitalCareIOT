@@ -34,6 +34,11 @@ public:
     void update();
 
     /**
+     * @brief Dừng dịch vụ BLE và giải phóng tài nguyên trước khi Deep Sleep
+     */
+    void stop();
+
+    /**
      * @brief Kiểm tra xem có thiết bị (iPhone/Android) đang kết nối hay không
      */
     bool isConnected() const { return _deviceConnected; }
@@ -59,6 +64,17 @@ public:
         _storageMgr = storageMgr;
     }
 
+    /**
+     * @brief Kiểm tra xem vừa mới kết nối thiết bị hay không (để bắn gói tin ban đầu ngay lập tức)
+     */
+    bool checkAndClearJustConnected() {
+        if (_justConnected) {
+            _justConnected = false;
+            return true;
+        }
+        return false;
+    }
+
     // Callbacks từ BLEServer
     void onConnect(BLEServer* pServer) override;
     void onDisconnect(BLEServer* pServer) override;
@@ -77,6 +93,7 @@ private:
 
     bool     _deviceConnected;
     bool     _oldDeviceConnected;
+    bool     _justConnected;
     bool     _pendingHistorySync;
 
     StorageManager* _storageMgr;

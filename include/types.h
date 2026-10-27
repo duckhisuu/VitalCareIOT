@@ -12,6 +12,17 @@ enum class AlertLevel : uint8_t {
 };
 
 // =============================================================================
+// =============================================================================
+// THÔNG TIN TRẠNG THÁI NGUỒN & PIN LIPO (BATTERY TELEMETRY)
+// =============================================================================
+struct BatteryInfo {
+    float   voltage     = 0.0f;   // Điện áp pin đo được (V), ví dụ 3.85V
+    uint8_t percentage  = 0;      // Dung lượng pin ước tính (0 - 100%)
+    bool    isCharging  = false;  // Trạng thái cắm sạc qua cổng Type-C
+    bool    isLow       = false;  // Cảnh báo pin yếu (< 20%)
+};
+
+// =============================================================================
 // CẤU TRÚC DỮ LIỆU CẢM BIẾN NỘI BỘ
 // =============================================================================
 struct SensorData {
@@ -24,6 +35,7 @@ struct SensorData {
     float coreTemp = 0.0f;        // Thân nhiệt lõi sau bộ lọc EMA + bù nhiệt (°C)
     bool fingerDetected = false;  // Cờ báo ngón tay/da đang tiếp xúc bề mặt cảm biến
     bool tempValid = false;       // Cờ báo giao tiếp I2C cảm biến nhiệt độ thành công
+    BatteryInfo battery;          // Trạng thái điện áp & pin LiPo
 };
 
 // =============================================================================
@@ -52,7 +64,9 @@ struct VitalPacket {
                           //   bit 0: fingerDetected (1=có tiếp xúc, 0=rời tay)
                           //   bit 1: tempValid (1=nhiệt độ hợp lệ)
                           //   bit 2-3: AlertLevel (0:NO_PATIENT, 1:NORMAL, 2:WARNING, 3:CRITICAL)
-                          //   bit 4-7: Reserved (dành cho BLE sync/Store-and-forward ACK)
+                          //   bit 4: batteryLow (1=pin yếu < 20%)
+                          //   bit 5: batteryCharging (1=đang sạc)
+                          //   bit 6-7: Reserved (dành cho BLE sync/Store-and-forward ACK)
 };
 #pragma pack(pop)
 
@@ -66,15 +80,20 @@ enum class TouchGesture : uint8_t {
     NONE        = 0,
     SWIPE_LEFT  = 1,  // Vuốt từ phải sang trái (Chuyển sang trang kế tiếp)
     SWIPE_RIGHT = 2,  // Vuốt từ trái sang phải (Chuyển về trang trước)
-    TAP         = 3   // Chạm nhẹ vào màn hình
+    TAP         = 3,  // Chạm nhẹ vào màn hình
+    SWIPE_UP    = 4,  // Vuốt lên (Cuộn xuống xem bản ghi cũ)
+    SWIPE_DOWN  = 5   // Vuốt xuống (Cuộn lên xem bản ghi mới)
 };
 
 // =============================================================================
-// CHẾ ĐỘ MÀN HÌNH HIỂN THỊ (SCREEN NAVIGATION)
+// CHẾ ĐỘ MÀN HÌNH HIỂN THỊ (SCREEN NAVIGATION - 5 SCREENS CAROUSEL & MODAL)
 // =============================================================================
 enum class ScreenMode : uint8_t {
-    LIVE_DASHBOARD  = 0,  // Màn hình 1: Theo dõi sinh tồn trực tiếp thời gian thực
-    HISTORY_STORAGE = 1   // Màn hình 2: Lịch sử đo & Quản lý bộ nhớ Flash
+    LIVE_DASHBOARD  = 0,  // Màn hình 1: Dashboard sinh hiệu trực tiếp (3 thẻ + Banner EWS)
+    PPG_CHART       = 1,  // Màn hình 2: Biểu đồ sóng mạch PPG (Lưới 100Hz + 4 thẻ chỉ số)
+    HISTORY_TREND   = 2,  // Màn hình 3: Lịch sử đo & Xu hướng (Đồ thị HR/SpO2/Temp + Cuộn bản ghi)
+    SYSTEM_OFFLINE  = 3,  // Màn hình 4: Hệ thống & Bộ nhớ Offline (2x2 grid Pin/Flash/BLE/I2C)
+    CRITICAL_ALERT  = 4   // Màn hình Cảnh báo nguy kịch (Viền đỏ neon + Nút tắt còi cảm ứng)
 };
 
 // =============================================================================

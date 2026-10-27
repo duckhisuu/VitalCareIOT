@@ -26,12 +26,25 @@ bool TouchManager::begin(TwoWire* wire) {
 
     if (!_wire) return false;
 
-    // 1. Quét an toàn các địa chỉ I2C của chip cảm ứng điện dung
+    // 1. Phần cứng Reset chip cảm ứng FT6336G trên board ES3C28P (GPIO 18 Active LOW)
+    if (TOUCH_PIN_RST >= 0) {
+        pinMode(TOUCH_PIN_RST, OUTPUT);
+        digitalWrite(TOUCH_PIN_RST, LOW);  // Kéo LOW để kích hoạt Reset
+        delay(10);
+        digitalWrite(TOUCH_PIN_RST, HIGH); // Kéo HIGH để chip thức dậy
+        delay(50);                         // Chờ chip sẵn sàng nhận lệnh I2C
+    }
+
+    if (TOUCH_PIN_INT >= 0) {
+        pinMode(TOUCH_PIN_INT, INPUT_PULLUP);
+    }
+
+    // 2. Quét an toàn các địa chỉ I2C của chip cảm ứng điện dung
     if (pingAddress(0x38)) {
         _touchAddr = 0x38;
         _chipType = TouchChipType::FT6X36;
         _isAvailable = true;
-        Serial.println("[TOUCH] Detected FT6236/FT6336 capacitive touch at I2C 0x38.");
+        Serial.println("[TOUCH] Detected FT6236/FT6336 capacitive touch at I2C 0x38 (Reset OK).");
     } else if (pingAddress(0x15)) {
         _touchAddr = 0x15;
         _chipType = TouchChipType::CST816;
@@ -50,7 +63,7 @@ bool TouchManager::begin(TwoWire* wire) {
     } else {
         _isAvailable = false;
         Serial.println("[TOUCH] No capacitive touch controller detected on I2C bus.");
-        Serial.println("[TOUCH] Screen navigation active via Buttons (GPIO 7/0) and Auto-Carousel.");
+        Serial.println("[TOUCH] Screen navigation active via Buttons (GPIO 7/0).");
     }
 
     return _isAvailable;
@@ -84,11 +97,15 @@ bool TouchManager::readFT6x36(bool* touched, int16_t* x, int16_t* y, TouchGestur
         *y = 239 - rawX;
     }
 
-    // Nhận diện cử chỉ phần cứng của FT6336: 0x14=Move Right, 0x1C=Move Left
+    // Nhận diện cử chỉ phần cứng của FT6336: 0x14=Move Right, 0x1C=Move Left, 0x10=Move Up, 0x18=Move Down
     if (gesture == 0x14) {
         *hwGesture = TouchGesture::SWIPE_RIGHT;
     } else if (gesture == 0x1C) {
         *hwGesture = TouchGesture::SWIPE_LEFT;
+    } else if (gesture == 0x10) {
+        *hwGesture = TouchGesture::SWIPE_UP;
+    } else if (gesture == 0x18) {
+        *hwGesture = TouchGesture::SWIPE_DOWN;
     }
 
     return true;
@@ -119,8 +136,12 @@ bool TouchManager::readCST816(bool* touched, int16_t* x, int16_t* y, TouchGestur
         *y = 239 - rawX;
     }
 
-    // CST816: 0x03=Swipe Left, 0x04=Swipe Right, 0x05=Click/Tap
-    if (gesture == 0x03) {
+    // CST816: 0x01=Swipe Up, 0x02=Swipe Down, 0x03=Swipe Left, 0x04=Swipe Right, 0x05=Click/Tap
+    if (gesture == 0x01) {
+        *hwGesture = TouchGesture::SWIPE_UP;
+    } else if (gesture == 0x02) {
+        *hwGesture = TouchGesture::SWIPE_DOWN;
+    } else if (gesture == 0x03) {
         *hwGesture = TouchGesture::SWIPE_LEFT;
     } else if (gesture == 0x04) {
         *hwGesture = TouchGesture::SWIPE_RIGHT;
@@ -148,8 +169,8 @@ TouchGesture TouchManager::detectGesture() {
     if (!_isAvailable) return TouchGesture::NONE;
 
     unsigned long now = millis();
-    // Giới hạn tần số đọc I2C Touch ở mức 20Hz (50ms/lần) để tối ưu băng thông I2C cho Bio Sensor Hub
-    if (now - _lastPollTime < 50) return TouchGesture::NONE;
+    // Giới hạn tần số đọc I2C Touch ở mức 40Hz (25ms/lần)
+    if (now - _lastPollTime < 25) return TouchGesture::NONE;
     _lastPollTime = now;
 
     bool touched = false;
@@ -164,13 +185,7 @@ TouchGesture TouchManager::detectGesture() {
         return TouchGesture::NONE;
     }
 
-    // Nếu chip cảm ứng tự nhận diện được cử chỉ phần cứng
-    if (hwGesture != TouchGesture::NONE) {
-        _isTouchDown = false;
-        return hwGesture;
-    }
-
-    // Bộ nhận diện cử chỉ phần mềm (Software Gesture State Machine)
+    // Bộ nhận diện cử chỉ phần mềm (Software Gesture State Machine trên tọa độ xoay ngang)
     // 1. Bắt đầu chạm (Touch Down)
     if (touched && !_isTouchDown) {
         _isTouchDown = true;
@@ -195,19 +210,33 @@ TouchGesture TouchManager::detectGesture() {
         unsigned long duration = now - _startTime;
         int16_t deltaX = _currentX - _startX;
         int16_t deltaY = _currentY - _startY;
+        int16_t absX = abs(deltaX);
+        int16_t absY = abs(deltaY);
 
         if (duration >= 30 && duration <= SWIPE_MAX_TIME_MS) {
-            int16_t absX = abs(deltaX);
-            int16_t absY = abs(deltaY);
-
-            // Vuốt ngang dứt khoát
-            if (absX >= SWIPE_MIN_DISTANCE_PX && absX > (absY * 1.1f)) {
+            // Vuốt ngang (Horizontal Swipe)
+            if (absX >= SWIPE_MIN_DISTANCE_PX && absX >= absY) {
                 if (deltaX < 0) {
+                    Serial.printf("[TOUCH] Swipe Left (dx=%d, dy=%d, dt=%lums)\n", deltaX, deltaY, duration);
                     return TouchGesture::SWIPE_LEFT;
                 } else {
+                    Serial.printf("[TOUCH] Swipe Right (dx=%d, dy=%d, dt=%lums)\n", deltaX, deltaY, duration);
                     return TouchGesture::SWIPE_RIGHT;
                 }
-            } else if (absX < 15 && absY < 15 && duration < 350) {
+            } 
+            // Vuốt dọc (Vertical Swipe) -> Hỗ trợ cuộn danh sách lịch sử đo lên / xuống
+            else if (absY >= SWIPE_MIN_DISTANCE_PX && absY > absX) {
+                if (deltaY < 0) {
+                    Serial.printf("[TOUCH] Swipe Up (dy=%d, dt=%lums) -> Cuộn xuống\n", deltaY, duration);
+                    return TouchGesture::SWIPE_UP;
+                } else {
+                    Serial.printf("[TOUCH] Swipe Down (dy=%d, dt=%lums) -> Cuộn lên\n", deltaY, duration);
+                    return TouchGesture::SWIPE_DOWN;
+                }
+            }
+            // Chạm nhẹ (Tap): độ dịch chuyển < 30px và thời gian < 600ms
+            else if (absX < 30 && absY < 30 && duration <= 600) {
+                Serial.printf("[TOUCH] Screen Tap at (%d, %d), dt=%lums\n", _startX, _startY, duration);
                 return TouchGesture::TAP;
             }
         }

@@ -13,9 +13,10 @@ public:
      * @param hr Nhịp tim (bpm)
      * @param spo2 Nồng độ bão hòa oxy máu (%)
      * @param coreTemp Thân nhiệt lõi (°C)
+     * @param fingerDetected Cảm biến phát hiện tiếp xúc ngón tay / bề mặt da
      * @return EWSResult Chứa điểm số, phân cấp cảnh báo và chuỗi giao diện hiển thị
      */
-    static EWSResult evaluate(int hr, int spo2, float coreTemp);
+    static EWSResult evaluate(int hr, int spo2, float coreTemp, bool fingerDetected = true);
 
     /**
      * @brief Tính điểm thành phần theo nhịp tim (HR)

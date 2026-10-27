@@ -5,12 +5,13 @@
 #include <SparkFun_Bio_Sensor_Hub_Library.h>
 #include "config.h"
 #include "types.h"
+#include "battery_manager.h"
 
 /**
- * @brief Lớp quản trị toàn bộ cảm biến trên bus I2C
+ * @brief Lớp quản trị toàn bộ cảm biến trên bus I2C và ADC nguồn pin
  * Tích hợp MAX30205 (nhiệt độ y tế với lọc EMA),
  * SparkFun SEN-15219 (MAX32664A + MAX30101 với Sample & Hold),
- * và RTC DS3231.
+ * RTC DS3231, và BatteryManager đo pin LiPo qua ADC ESP32-S3.
  */
 class SensorManager {
 public:
@@ -23,14 +24,14 @@ public:
     bool begin();
 
     /**
-     * @brief Polling dữ liệu quang học từ Bio Hub SEN-15219
+     * @brief Polling dữ liệu quang học từ Bio Hub SEN-15219 và cập nhật điện áp pin
      * Cần được gọi thường xuyên trong vòng lặp loop() (~50Hz) để tránh tràn FIFO phần cứng
      */
     void update();
 
     /**
      * @brief Lấy ảnh chụp dữ liệu sinh tồn mới nhất (Snapshot)
-     * Đọc MAX30205, tính EMA, áp dụng timeout Sample & Hold cho dữ liệu quang học
+     * Đọc MAX30205, tính EMA, áp dụng timeout Sample & Hold cho dữ liệu quang học, đọc pin
      */
     SensorData getLatestData();
 
@@ -45,9 +46,16 @@ public:
     void setTime(uint32_t unixTime);
 
     /**
-     * @brief Đóng gói dữ liệu thành gói tin 10 bytes chuẩn nhị phân
+     * @brief Lấy thông tin pin LiPo và trạng thái sạc
      */
-    VitalPacket createPacket(const SensorData& data, uint8_t ewsScore, AlertLevel level);
+    BatteryInfo getBatteryInfo() const { return _batteryManager.getInfo(); }
+
+    /**
+     * @brief Đóng gói dữ liệu thành gói tin 10 bytes chuẩn nhị phân
+     * @param isRealtime Cờ báo gói tin được gửi Real-time (1Hz) do phát hiện bất thường lâm sàng
+     * @param isPeriodic Cờ báo gói tin được gửi định kỳ (5 phút) ở trạng thái bình thường
+     */
+    VitalPacket createPacket(const SensorData& data, uint8_t ewsScore, AlertLevel level, bool isRealtime = false, bool isPeriodic = false);
 
     /**
      * @brief Cứu hộ / Khởi tạo lại chip cảm biến quang học Bio Hub
@@ -58,6 +66,7 @@ private:
     float readRawMAX30205();
     float applyTempEMA(float rawTemp);
 
+    BatteryManager _batteryManager;
     RTC_DS3231 _rtc;
     SparkFun_Bio_Sensor_Hub _bioHub;
     bioData _body;
@@ -76,6 +85,7 @@ private:
 
     // Trạng thái kết nối phần cứng & tự phục hồi bus I2C (Hot-plug & Bus Guard)
     bool     _rtcReady;
+    bool     _timeSynced;
     bool     _bioHubReady;
     bool     _bioHubConnected;
     uint8_t  _consecutiveI2CErrors;

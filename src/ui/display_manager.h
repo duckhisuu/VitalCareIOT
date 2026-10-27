@@ -5,6 +5,7 @@
 #include <LovyanGFX.hpp>
 #include "config.h"
 #include "types.h"
+#include "font_vietnamese_clean.h"
 
 /**
  * @brief Lớp phần cứng màn hình LGFX tùy biến cho module ES3C28P (ILI9341 SPI)
@@ -20,100 +21,125 @@ public:
 };
 
 /**
- * @brief Cấu trúc lưu vết trạng thái giao diện (State Caching)
- * Dùng để phát hiện thay đổi và chỉ redraw pixel cần thiết, loại bỏ hoàn toàn nhấp nháy (Zero-Flicker)
+ * @brief Cấu trúc lưu vết trạng thái giao diện (Zero-Flicker State Caching)
  */
 struct DisplayCache {
-    ScreenMode currentMode          = ScreenMode::LIVE_DASHBOARD;
-    uint8_t    lastSecond           = 255;
-    int        lastHR               = -999;
-    int        lastSpO2             = -999;
-    int        lastTempTenths       = -999;
-    AlertLevel lastAlertLevel       = static_cast<AlertLevel>(255);
-    int        lastEwsScore         = -999;
-    bool       isLayoutReady        = false;
+    ScreenMode currentMode             = ScreenMode::LIVE_DASHBOARD;
+    uint8_t    lastSecond              = 255;
+    int        lastHR                  = -999;
+    int        lastSpO2                = -999;
+    int        lastTempTenths          = -999;
+    int        lastConfidence          = -999;
+    AlertLevel lastAlertLevel          = static_cast<AlertLevel>(255);
+    int        lastEwsScore            = -999;
+    bool       isLayoutReady           = false;
 
-    // Bộ nhớ đệm dành riêng cho Màn hình Lịch sử & Bộ nhớ
-    int        lastUsagePercentInt  = -1;
-    size_t     lastTotalRecords     = 0xFFFFFFFF;
-    uint32_t   lastHistoryTimeHash  = 0;
-    bool       lastBleConnected     = false;
+    // Bộ nhớ đệm lịch sử & bộ nhớ
+    int        lastUsagePercentInt     = -1;
+    size_t     lastTotalRecords        = 0xFFFFFFFF;
+    size_t     lastHistoryOffset       = 0xFFFFFFFF;
+    uint32_t   lastHistoryTimeHash     = 0;
+
+    // Bộ nhớ đệm trạng thái Pin & Bluetooth
+    int        lastBatPercent          = -999;
+    int        lastBatVoltageTenths    = -999;
+    bool       lastBatCharging         = false;
+    bool       lastBatLow              = false;
+    bool       lastBleConnected        = false;
+    bool       lastBleRealtime         = false;
 };
 
 /**
- * @brief Bộ quản trị giao diện người dùng Dashboard y tế đa màn hình
- * Hỗ trợ Màn hình 1 (Live Vital Dashboard) và Màn hình 2 (History & Storage)
+ * @brief Bộ quản trị giao diện người dùng y tế cao cấp (Apple Watch / Garmin Style)
+ * Hỗ trợ 5 màn hình:
+ * 1. Live Vital Dashboard (Màn hình chính)
+ * 2. Biểu đồ sóng mạch quang học PPG 100Hz
+ * 3. Lịch sử đo & Đồ thị xu hướng 3 đường (HR, SpO2, Thân nhiệt) + Cuộn phân trang
+ * 4. Hệ thống & Quản lý bộ nhớ Offline (2x2 grid)
+ * 5. Cảnh báo lâm sàng nguy kịch (Modal xác nhận tắt còi)
  */
 class DisplayManager {
 public:
     DisplayManager();
 
-    /**
-     * @brief Khởi tạo màn hình TFT, cấu hình xoay ngang và dựng layout mặc định
-     * @return true nếu khởi tạo thành công
-     */
     bool begin();
-
-    /**
-     * @brief Dựng khung giao diện tĩnh tùy theo chế độ màn hình hiện tại
-     */
-    void drawStaticLayout();
-
-    /**
-     * @brief Cập nhật dữ liệu cho Màn hình 1: Theo dõi sinh tồn trực tiếp
-     */
-    void update(const DateTime& now, const SensorData& data, const EWSResult& ews);
-
-    /**
-     * @brief Cập nhật dữ liệu cho Màn hình 2: Lịch sử đo & Quản trị bộ nhớ Flash
-     */
-    void updateHistoryScreen(const DateTime& now, const StorageStats& stats, 
-                             const VitalPacket* records, size_t count);
-
-    /**
-     * @brief Thiết lập chế độ màn hình hiển thị
-     */
-    void setScreenMode(ScreenMode mode);
-
-    /**
-     * @brief Chuyển đổi qua lại giữa Màn hình 1 và Màn hình 2 (Toggle Screen)
-     */
-    void toggleScreenMode();
-
-    /**
-     * @brief Lấy chế độ màn hình hiện tại
-     */
-    ScreenMode getScreenMode() const;
-
-    /**
-     * @brief Điều chỉnh độ sáng đèn nền (0 - 255)
-     */
     void setBrightness(uint8_t brightness);
+    void setScreenMode(ScreenMode mode);
+    ScreenMode getScreenMode() const;
+    void nextScreen();
+    void prevScreen();
 
-    /**
-     * @brief Cập nhật trạng thái kết nối Bluetooth BLE lên thanh tiêu đề
-     */
-    void setBleConnected(bool connected) { _bleConnected = connected; }
+    void setBleStatus(bool connected, bool isRealtime = false) {
+        _bleConnected = connected;
+        _bleRealtime = isRealtime;
+    }
+    void setBleConnected(bool connected) { setBleStatus(connected, false); }
+
+    // Phương thức cập nhật chung cho toàn bộ giao diện theo ScreenMode hiện tại
+    void update(const DateTime& now, const SensorData& data, const EWSResult& ews, 
+                const StorageStats& stats, const VitalPacket* historyRecords, 
+                size_t historyCount, size_t historyOffset = 0);
+
+    // Cập nhật sóng PPG thời gian thực
+    void pushPPGSample(int rawValue);
+
+    // Xử lý xác nhận còi báo động khẩn cấp
+    void acknowledgeCriticalAlert();
+    bool isCriticalSilenced() const { return _criticalSilenced; }
+    void resetCriticalSilence() { _criticalSilenced = false; }
+
+    // Tắt nguồn & Ngủ sâu
+    void showShutdownScreen();
+    void sleep();
+
+    // Icon Vector Drawing Helpers
+    void drawHeartIcon(int16_t x, int16_t y, uint16_t color);
+    void drawLungsIcon(int16_t x, int16_t y, uint16_t color);
+    void drawThermometerIcon(int16_t x, int16_t y, uint16_t color);
+    void drawShieldCheckIcon(int16_t x, int16_t y, uint16_t color);
+    void drawPerfusionIcon(int16_t x, int16_t y, uint16_t color);
+    void drawCloudSyncIcon(int16_t x, int16_t y, uint16_t color);
+    void drawCpuIcon(int16_t x, int16_t y, uint16_t color);
+    void drawSdIcon(int16_t x, int16_t y, uint16_t color);
+    void drawBleIcon(int16_t x, int16_t y, bool connected);
+    void drawBatteryWidget(int16_t x, int16_t y, const BatteryInfo& bat);
+    void drawWarningTriangleIcon(int16_t x, int16_t y, uint16_t color);
+    void drawFingerprintIcon(int16_t x, int16_t y, uint16_t color);
+    void drawPaginationDots(uint8_t activeIndex, uint8_t totalDots = 5);
 
 private:
     LGFX_ES3C28P _tft;
     DisplayCache _cache;
     ScreenMode   _screenMode;
+    ScreenMode   _prevNormalMode;
     bool         _bleConnected;
+    bool         _bleRealtime;
+    BatteryInfo  _lastBatInfo;
+    bool         _criticalSilenced;
 
-    // Vẽ layout tĩnh theo từng màn hình
+    // Buffer hiển thị sóng mạch PPG
+    static constexpr size_t PPG_BUFFER_SIZE = 140;
+    int16_t      _ppgBuffer[PPG_BUFFER_SIZE];
+    size_t       _ppgHead;
+    float        _ppgPhase;
+
+    // Vẽ bố cục tĩnh từng màn hình
+    void drawStaticLayout();
     void drawStaticLiveDashboard();
-    void drawStaticHistoryScreen();
+    void drawStaticPPGChart();
+    void drawStaticHistoryTrend();
+    void drawStaticSystemOffline();
+    void drawStaticCriticalAlert(const EWSResult& ews, const SensorData& data);
 
-    // Các hàm cập nhật Màn hình 1 (Live)
-    void updateLiveHeader(const DateTime& now);
-    void updateHeartRate(int hr);
-    void updateSpO2(int spo2);
-    void updateTemperature(float coreTemp);
-    void updateEWSAlert(const EWSResult& ews);
+    // Cập nhật động từng màn hình
+    void updateLiveDashboard(const DateTime& now, const SensorData& data, const EWSResult& ews);
+    void updatePPGChartScreen(const DateTime& now, const SensorData& data);
+    void updateHistoryTrendScreen(const DateTime& now, const SensorData& data, 
+                                 const StorageStats& stats, const VitalPacket* records, 
+                                 size_t count, size_t offset);
+    void updateSystemOfflineScreen(const DateTime& now, const SensorData& data, const StorageStats& stats);
+    void updateCriticalAlertScreen(const DateTime& now, const SensorData& data, const EWSResult& ews);
 
-    // Các hàm cập nhật Màn hình 2 (History & Storage)
-    void updateHistoryHeader(const DateTime& now);
-    void updateStorageStatus(const StorageStats& stats);
-    void updateRecentRecordsTable(const VitalPacket* records, size_t count);
+    // Header chung cho các màn hình
+    void drawUniversalHeader(const DateTime& now, const char* title, const BatteryInfo& bat, bool showDate = false);
 };
