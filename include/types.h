@@ -12,7 +12,6 @@ enum class AlertLevel : uint8_t {
 };
 
 // =============================================================================
-// =============================================================================
 // THÔNG TIN TRẠNG THÁI NGUỒN & PIN LIPO (BATTERY TELEMETRY)
 // =============================================================================
 struct BatteryInfo {
@@ -26,15 +25,15 @@ struct BatteryInfo {
 // CẤU TRÚC DỮ LIỆU CẢM BIẾN NỘI BỘ
 // =============================================================================
 struct SensorData {
-    uint32_t timestamp = 0;       // Unix epoch timestamp từ RTC DS3231
-    int heartRate = 0;           // Nhịp tim (bpm, 0 nếu mất tiếp xúc)
-    int spO2 = 0;                // Nồng độ oxy trong máu đã hiệu chuẩn (% SpO2, 0 nếu mất tiếp xúc)
-    int rawSpO2 = 0;             // Nồng độ oxy thô đo trực tiếp từ MAX32664 (%)
-    int confidence = 0;          // Độ tin cậy thuật toán từ MAX32664 (%)
+    uint32_t timestamp = 0;       // Local Unix timestamp phục vụ hiển thị
+    int heartRate = 0;            // Nhịp tim (bpm, 0 nếu mất tiếp xúc)
+    int spO2 = 0;                 // Nồng độ oxy trong máu đã hiệu chuẩn (% SpO2, 0 nếu mất tiếp xúc)
+    int rawSpO2 = 0;              // Nồng độ oxy thô đo trực tiếp từ MAX32664 (%)
+    int confidence = 0;           // Độ tin cậy thuật toán từ MAX32664 (%)
     float rawSkinTemp = 0.0f;     // Thân nhiệt da đo trực tiếp từ MAX30205 (°C)
     float coreTemp = 0.0f;        // Thân nhiệt lõi sau bộ lọc EMA + bù nhiệt (°C)
-    bool fingerDetected = false;  // Cờ báo ngón tay/da đang tiếp xúc bề mặt cảm biến
-    bool tempValid = false;       // Cờ báo giao tiếp I2C cảm biến nhiệt độ thành công
+    bool fingerDetected = false;  // Cờ báo ngón tay/cổ tay đang tiếp xúc bề mặt cảm biến
+    bool tempValid = false;       // Cờ báo thân nhiệt hợp lệ
     BatteryInfo battery;          // Trạng thái điện áp & pin LiPo
 };
 
@@ -51,27 +50,110 @@ struct EWSResult {
 };
 
 // =============================================================================
-// GÓI TIN CHUẨN 10-BYTE PACKED (LITTLEFS STORAGE & BLE GATT SERVICE)
+// GÓI TIN NỘI BỘ 10-BYTE PHỤC VỤ HIỂN THỊ ĐỒ THỊ & LỊCH SỬ TRÊN MÀN HÌNH TFT
 // =============================================================================
 #pragma pack(push, 1)
 struct VitalPacket {
-    uint32_t timestamp;   // 4 bytes: Unix epoch timestamp
+    uint32_t timestamp;   // 4 bytes: Local Unix timestamp để vẽ giờ trên màn hình
     uint8_t  heartRate;   // 1 byte : 0 - 255 bpm
     uint8_t  spO2;        // 1 byte : 0 - 100 %
-    int16_t  tempCenti;   // 2 bytes: Thân nhiệt nhân 100 (vd 37.25°C -> 3725)
+    int16_t  tempCenti;   // 2 bytes: Thân nhiệt nhân 100 (vd 36.65°C -> 3665)
     uint8_t  ewsScore;    // 1 byte : Điểm cảnh báo sớm EWS (0 - 9)
-    uint8_t  statusFlags; // 1 byte : Bitmask trạng thái:
-                          //   bit 0: fingerDetected (1=có tiếp xúc, 0=rời tay)
-                          //   bit 1: tempValid (1=nhiệt độ hợp lệ)
-                          //   bit 2-3: AlertLevel (0:NO_PATIENT, 1:NORMAL, 2:WARNING, 3:CRITICAL)
-                          //   bit 4: batteryLow (1=pin yếu < 20%)
-                          //   bit 5: batteryCharging (1=đang sạc)
-                          //   bit 6-7: Reserved (dành cho BLE sync/Store-and-forward ACK)
+    uint8_t  statusFlags; // 1 byte : Cờ trạng thái nội bộ UI
 };
 #pragma pack(pop)
 
-// Ràng buộc nghiêm ngặt kích thước gói tin đúng 10 bytes trong thời gian biên dịch
-static_assert(sizeof(VitalPacket) == 10, "VitalPacket must be exactly 10 bytes packed for IoMT storage and BLE GATT!");
+static_assert(sizeof(VitalPacket) == 10, "VitalPacket must be 10 bytes packed!");
+
+// =============================================================================
+// CHUẨN GIAO THỨC BLE_PROTOCOL.md (TƯƠNG THÍCH 100% APP FLUTTER CỦA NHÓM)
+// =============================================================================
+
+// Mục 3.5: Bit flags của gói `live` và bản ghi CSV
+namespace BleSampleFlags {
+    constexpr uint8_t TIME_INVALID = 0x01; // Giờ chưa được chỉnh (ts trong CSV là giây từ lúc boot)
+    constexpr uint8_t TEMP_INVALID = 0x02; // Không có nhiệt độ hợp lệ
+    constexpr uint8_t BIO_INVALID  = 0x04; // Nhịp tim không hợp lệ (không tiếp xúc hoặc độ tin cậy thấp)
+    constexpr uint8_t LOOSE        = 0x08; // Cảnh báo tiếp xúc lỏng / đang dò mạch
+    constexpr uint8_t ALERT        = 0x10; // Cảnh báo vượt ngưỡng lâm sàng (EWS >= 1)
+    constexpr uint8_t SPO2_INVALID = 0x20; // SpO2 chưa tính xong (spo2 == 0) hoặc nhịp tim không hợp lệ
+}
+
+// Mục 3.2: Bit flags của gói `status` (19 bytes)
+namespace BleStatusFlags {
+    constexpr uint8_t RTC_VALID    = 0x01; // Đồng hồ thiết bị đã được chỉnh chuẩn UTC
+    constexpr uint8_t SEN_READY    = 0x02; // Phần cứng cảm biến y tế sẵn sàng
+    constexpr uint8_t SYNCING      = 0x04; // Đang truyền dữ liệu đồng bộ batch
+    constexpr uint8_t LOG_OVERFLOW = 0x08; // Bộ nhớ từng bị đầy và đã xóa FIFO segment cũ nhất
+}
+
+// Mục 3.3: Opcode lệnh điều khiển trên Characteristic `control`
+enum class BleCtrlOpcode : uint8_t {
+    SET_TIME   = 0x01, // [0x01][u32 epochUtc][i16 tzMinutes] (7 bytes)
+    SYNC_START = 0x02, // [0x02] (1 byte)
+    SYNC_ACK   = 0x03, // [0x03][u16 segmentId] (3 bytes)
+    SYNC_ABORT = 0x04, // [0x04] (1 byte)
+    CLEAR_LOG  = 0x05  // [0x05] (1 byte)
+};
+
+// Mục 3.4: Loại gói tin trên Characteristic `sync`
+enum class BleSyncChunkType : uint8_t {
+    DATA        = 0,   // Đoạn nội dung file CSV của segment (tối đa MTU - 8 bytes)
+    SEGMENT_END = 1,   // Kết thúc segment: u32 totalBytes + u32 crc32
+    SYNC_DONE   = 2    // Đã gửi hết toàn bộ các segment chờ đồng bộ
+};
+
+constexpr int16_t BLE_TEMP_INVALID_VALUE = -32768; // 0x8000 theo mục 3.1
+
+#pragma pack(push, 1)
+// Mục 3.1: Gói `live` — Đúng 16 bytes (Little-Endian)
+struct BleLivePacket {
+    uint32_t epochUtc;         // Offset 0 : Giây từ 1970-01-01 UTC (0 nếu chưa có giờ chuẩn)
+    int16_t  temperatureX100;  // Offset 4 : Nhiệt độ × 100 (-32768 nếu không hợp lệ)
+    uint16_t heartRate;        // Offset 6 : Nhịp tim (bpm)
+    uint8_t  spo2;             // Offset 8 : SpO2 (%)
+    uint8_t  confidence;       // Offset 9 : Độ tin cậy nhịp tim (%)
+    uint8_t  fingerStatus;     // Offset 10: 0=không có vật, 1=đang tính, 2=có vật, 3=tiếp xúc tốt
+    uint8_t  flags;            // Offset 11: BleSampleFlags bitmask
+    uint16_t seq;              // Offset 12: Số thứ tự gói tăng dần +1 mỗi gói
+    uint8_t  ewsScore;         // Offset 14: Byte dự phòng 1 -> Điểm cảnh báo sớm EWS (App cũ tự bỏ qua)
+    uint8_t  alertLevel;       // Offset 15: Byte dự phòng 2 -> Mức cảnh báo AlertLevel
+};
+
+// Mục 3.2: Gói `status` — Đúng 19 bytes (Little-Endian)
+struct BleStatusPacket {
+    uint8_t  protocolVersion;  // Offset 0 : Hiện là 1
+    uint8_t  flags;            // Offset 1 : BleStatusFlags bitmask
+    uint8_t  battery;          // Offset 2 : Dung lượng pin (%)
+    uint32_t epochUtc;         // Offset 3 : Giờ UTC hiện tại của thiết bị (0 nếu chưa chỉnh)
+    int16_t  tzMinutes;        // Offset 7 : Múi giờ đang dùng (phút, Việt Nam = 420)
+    uint16_t pendingSegments;  // Offset 9 : Số segment chưa đồng bộ
+    uint32_t pendingBytes;     // Offset 11: Tổng số byte chưa đồng bộ
+    uint32_t fsFreeBytes;      // Offset 15: Bộ nhớ trống trên LittleFS (bytes)
+};
+
+// Mục 3.4: Header 5 bytes của mọi gói `sync`
+struct BleSyncHeader {
+    uint16_t segmentId;        // Offset 0
+    uint16_t chunkIndex;       // Offset 2
+    uint8_t  type;             // Offset 4 (0=DATA, 1=SEGMENT_END, 2=SYNC_DONE)
+};
+#pragma pack(pop)
+
+static_assert(sizeof(BleLivePacket)   == 16, "BleLivePacket must be exactly 16 bytes per BLE_PROTOCOL.md!");
+static_assert(sizeof(BleStatusPacket) == 19, "BleStatusPacket must be exactly 19 bytes per BLE_PROTOCOL.md!");
+static_assert(sizeof(BleSyncHeader)   == 5,  "BleSyncHeader must be exactly 5 bytes per BLE_PROTOCOL.md!");
+
+// Bản ghi cửa sổ trung bình 10 giây (phục vụ đệm RAM 60s & xuất dòng CSV #v2)
+struct CsvRecord {
+    uint32_t ts       = 0; // Epoch UTC (giây) ở cuối cửa sổ 10s (hoặc uptime giây nếu TIME_INVALID)
+    int16_t  t100     = 0; // Nhiệt độ trung bình × 100 (0 nếu TEMP_INVALID)
+    uint16_t hr       = 0; // Trung bình nhịp tim hợp lệ (0 nếu BIO_INVALID)
+    uint8_t  spo2     = 0; // Trung bình SpO2 hợp lệ (0 nếu SPO2_INVALID)
+    uint8_t  conf     = 0; // Trung bình độ tin cậy nhịp tim (0 nếu BIO_INVALID)
+    uint8_t  flags    = 0; // BleSampleFlags bitmask
+    uint8_t  ewsScore = 0; // Lưu kèm điểm EWS phục vụ hiển thị lịch sử trên màn hình TFT
+};
 
 // =============================================================================
 // PHÂN LOẠI CỬ CHỈ CẢM ỨNG MÀN HÌNH (TOUCH GESTURES)
@@ -91,21 +173,23 @@ enum class TouchGesture : uint8_t {
 enum class ScreenMode : uint8_t {
     LIVE_DASHBOARD  = 0,  // Màn hình 1: Dashboard sinh hiệu trực tiếp (3 thẻ + Banner EWS)
     PPG_CHART       = 1,  // Màn hình 2: Biểu đồ sóng mạch PPG (Lưới 100Hz + 4 thẻ chỉ số)
-    HISTORY_TREND   = 2,  // Màn hình 3: Lịch sử đo & Xu hướng (Đồ thị HR/SpO2/Temp + Cuộn bản ghi)
-    SYSTEM_OFFLINE  = 3,  // Màn hình 4: Hệ thống & Bộ nhớ Offline (2x2 grid Pin/Flash/BLE/I2C)
-    CRITICAL_ALERT  = 4   // Màn hình Cảnh báo nguy kịch (Viền đỏ neon + Nút tắt còi cảm ứng)
+    TREND_CHART     = 2,  // Màn hình 3: Biểu đồ xu hướng riêng (3 chỉ số, màu sắc & trục Y chuẩn)
+    HISTORY_LOG     = 3,  // Màn hình 4: Lịch sử đo số riêng (danh sách bản ghi nhiều dòng + phân trang)
+    SYSTEM_OFFLINE  = 4,  // Màn hình 5: Hệ thống & Bộ nhớ Offline (2x2 grid Pin/Flash/BLE/I2C)
+    CRITICAL_ALERT  = 5   // Màn hình Cảnh báo nguy kịch (Modal xác nhận tắt còi)
 };
 
 // =============================================================================
-// THỐNG KÊ TRẠNG THÁI LƯU TRỮ FLASH LITTLEFS
+// THỐNG KÊ TRẠNG THÁI LƯU TRỮ FLASH LITTLEFS & HÀNG ĐỢI ĐỒNG BỘ SEGMENT
 // =============================================================================
 struct StorageStats {
     size_t   totalBytes        = 0;     // Tổng dung lượng phân vùng LittleFS (Bytes)
     size_t   usedBytes         = 0;     // Dung lượng đã sử dụng (Bytes)
     size_t   freeBytes         = 0;     // Dung lượng còn trống (Bytes)
     float    usagePercent      = 0.0f;  // Tỷ lệ chiếm dụng bộ nhớ (%)
-    size_t   totalRecords      = 0;     // Tổng số lượng bản ghi sinh hiệu đã lưu
+    size_t   totalRecords      = 0;     // Tổng số lượng bản ghi sinh hiệu hiện có
     float    estDaysRemaining  = 0.0f;  // Thời gian lưu trữ còn lại ước tính (Ngày)
-    uint16_t fileCount         = 0;     // Số lượng block file hiện có trong phân vùng
+    uint16_t fileCount         = 0;     // Số lượng segment file trên Flash
+    uint16_t pendingSegments   = 0;     // Số segment chưa đồng bộ (kể cả đệm RAM / segment đang ghi)
+    uint32_t pendingBytes      = 0;     // Tổng số byte CSV chưa đồng bộ
 };
-

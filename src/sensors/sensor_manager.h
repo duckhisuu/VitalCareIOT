@@ -36,19 +36,39 @@ public:
     SensorData getLatestData();
 
     /**
-     * @brief Lấy thời gian thực từ DS3231 (hoặc thời gian hệ thống nếu RTC lỗi)
+     * @brief Lấy thời gian địa phương (UTC + tzMinutes) để hiển thị lên màn hình đồng hồ
      */
     DateTime getCurrentTime();
 
     /**
-     * @brief Đồng bộ thời gian thực cho RTC DS3231 (phục vụ đồng bộ giờ từ điện thoại qua BLE)
+     * @brief Đồng bộ thời gian chuẩn UTC + múi giờ theo lệnh SET_TIME (0x01) của BLE_PROTOCOL.md
      */
-    void setTime(uint32_t unixTime);
+    void setTimeUtc(uint32_t epochUtc, int16_t tzMinutes = DEFAULT_TZ_MINUTES);
+
+    /**
+     * @brief Đồng bộ theo giờ địa phương (phục vụ lệnh Serial debug)
+     */
+    void setTime(uint32_t localUnixTime);
+
+    /**
+     * @brief Các getter phục vụ gói live (16B), status (19B) và bản ghi CSV #v2
+     */
+    bool     isTimeValid() const        { return _timeSynced; }
+    bool     isSensorsReady() const     { return _bioHubConnected || _max30205Ready; }
+    int16_t  getTzMinutes() const       { return _tzMinutes; }
+    uint32_t getEpochUtc() const;
+    uint32_t getRecordTimestamp() const;
+    uint8_t  getFingerStatus(const SensorData& d) const;
 
     /**
      * @brief Lấy thông tin pin LiPo và trạng thái sạc
      */
     BatteryInfo getBatteryInfo() const { return _batteryManager.getInfo(); }
+
+    /**
+     * @brief Đồng bộ trạng thái bật/tắt màn hình cho bộ đo lường pin (bù sụt áp tải động)
+     */
+    void setScreenAwake(bool awake) { _batteryManager.setScreenAwake(awake); }
 
     /**
      * @brief Đóng gói dữ liệu thành gói tin 10 bytes chuẩn nhị phân
@@ -77,19 +97,25 @@ private:
 
     // Trạng thái thuật toán quang học Sample & Hold
     int      _lastValidHR;
+    float    _filteredHR;
     int      _lastValidSpO2;
     int      _rawSpO2;
     int      _lastValidConf;
     uint32_t _lastValidOpticalTime;
+    uint32_t _lastValidSpO2Time;
     uint32_t _lastBioHubPollTime;
+    uint8_t  _noContactCount;
 
     // Trạng thái kết nối phần cứng & tự phục hồi bus I2C (Hot-plug & Bus Guard)
     bool     _rtcReady;
     bool     _timeSynced;
+    int16_t  _tzMinutes;
     bool     _bioHubReady;
     bool     _bioHubConnected;
     uint8_t  _consecutiveI2CErrors;
     uint32_t _lastReconnectAttemptTime;
+    uint8_t  _max30205Addr;
+    bool     _max30205Ready;
 
     bool pingI2C(uint8_t addr);
     void recoverI2CBus();

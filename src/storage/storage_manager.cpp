@@ -1,271 +1,435 @@
 #include "storage_manager.h"
+#include <algorithm>
+
+namespace {
+constexpr const char* CSV_V2_HEADER = "#v2\nts,t100,hr,spo2,conf,flags\n";
+constexpr size_t      CSV_V2_HEADER_LEN = 31;
+} // namespace
 
 StorageManager::StorageManager()
     : _fsReady(false),
-      _currentFileIndex(1),
-      _recordsInCurrentFile(0),
-      _totalRecordCount(0) {}
+      _logOverflow(false),
+      _activeSegmentId(1),
+      _activeSegmentBytes(0),
+      _ramCount(0),
+      _ramPendingBytes(0),
+      _uiRingHead(0),
+      _uiRingCount(0),
+      _statsDirty(true) {}
 
-String StorageManager::getFilePath(uint32_t index) const {
-    char buf[48];
-    snprintf(buf, sizeof(buf), "%s/rec_%05u.bin", STORAGE_DATA_DIR, index);
+String StorageManager::getSegmentPath(uint16_t segmentId) const {
+    char buf[40];
+    snprintf(buf, sizeof(buf), "%s/seg_%05u.csv", STORAGE_SEG_DIR, static_cast<unsigned>(segmentId));
     return String(buf);
+}
+
+size_t StorageManager::formatCsvRow(const CsvRecord& rec, char* outBuf, size_t bufSize) const {
+    int n = snprintf(outBuf, bufSize, "%u,%d,%u,%u,%u,%u\n",
+                     rec.ts,
+                     static_cast<int>(rec.t100),
+                     static_cast<unsigned>(rec.hr),
+                     static_cast<unsigned>(rec.spo2),
+                     static_cast<unsigned>(rec.conf),
+                     static_cast<unsigned>(rec.flags));
+    return (n > 0 && static_cast<size_t>(n) < bufSize) ? static_cast<size_t>(n) : 0;
+}
+
+void StorageManager::pushToUiRing(const CsvRecord& rec, int16_t tzMinutes) {
+    VitalPacket pkt{};
+    // Quy đổi sang giờ địa phương nếu đã có giờ chuẩn để hiển thị khớp đồng hồ trên màn hình TFT
+    if ((rec.flags & BleSampleFlags::TIME_INVALID) == 0 && rec.ts > 1700000000UL) {
+        int64_t localSec = static_cast<int64_t>(rec.ts) + static_cast<int64_t>(tzMinutes) * 60;
+        pkt.timestamp = static_cast<uint32_t>(localSec > 0 ? localSec : 0);
+    } else {
+        pkt.timestamp = rec.ts;
+    }
+    pkt.heartRate   = static_cast<uint8_t>(constrain(static_cast<int>(rec.hr), 0, 255));
+    pkt.spO2        = rec.spo2;
+    pkt.tempCenti   = rec.t100;
+    pkt.ewsScore    = rec.ewsScore;
+    pkt.statusFlags = rec.flags;
+
+    _uiRing[_uiRingHead] = pkt;
+    _uiRingHead = (_uiRingHead + 1) % UI_RING_CAPACITY;
+    if (_uiRingCount < UI_RING_CAPACITY) {
+        _uiRingCount++;
+    }
+}
+
+void StorageManager::loadRecentFromSegmentFile(const String& path) {
+    File f = LittleFS.open(path, "r");
+    if (!f) return;
+
+    // Nếu file lớn, nhảy tới ~2KB cuối để nạp nhanh các dòng mới nhất vào _uiRing lúc khởi động
+    if (f.size() > 2048) {
+        f.seek(f.size() - 2048);
+        f.readStringUntil('\n'); // Bỏ qua dòng bị cắt dở
+    }
+
+    while (f.available()) {
+        String line = f.readStringUntil('\n');
+        line.trim();
+        if (line.length() == 0 || line[0] < '0' || line[0] > '9') continue;
+
+        unsigned int ts = 0, hr = 0, spo2 = 0, conf = 0, flags = 0;
+        int t100 = 0;
+        if (sscanf(line.c_str(), "%u,%d,%u,%u,%u,%u", &ts, &t100, &hr, &spo2, &conf, &flags) == 6) {
+            CsvRecord rec{};
+            rec.ts       = ts;
+            rec.t100     = static_cast<int16_t>(t100);
+            rec.hr       = static_cast<uint16_t>(hr);
+            rec.spo2     = static_cast<uint8_t>(spo2);
+            rec.conf     = static_cast<uint8_t>(conf);
+            rec.flags    = static_cast<uint8_t>(flags);
+            rec.ewsScore = ((flags & BleSampleFlags::ALERT) != 0) ? 2 : 0;
+            pushToUiRing(rec, DEFAULT_TZ_MINUTES);
+        }
+    }
+    f.close();
 }
 
 bool StorageManager::begin(bool formatIfFailed) {
     _fsReady = LittleFS.begin(formatIfFailed);
     if (!_fsReady) {
-        Serial.println("[ERR] StorageManager: Failed to mount LittleFS!");
+        if (Serial) Serial.println("[ERR] StorageManager: Failed to mount LittleFS!");
         return false;
     }
 
-    // Đảm bảo thư mục lưu trữ tồn tại
-    if (!LittleFS.exists(STORAGE_DATA_DIR)) {
-        LittleFS.mkdir(STORAGE_DATA_DIR);
+    if (!LittleFS.exists(STORAGE_SEG_DIR)) {
+        LittleFS.mkdir(STORAGE_SEG_DIR);
     }
 
-    scanExistingFiles();
+    // Dọn dẹp thư mục nhị phân cũ (/vitals) nếu còn sót từ phiên bản trước để giải phóng 100% Flash cho CSV #v2
+    if (LittleFS.exists(STORAGE_LEGACY_DIR)) {
+        File oldRoot = LittleFS.open(STORAGE_LEGACY_DIR);
+        if (oldRoot && oldRoot.isDirectory()) {
+            File f = oldRoot.openNextFile();
+            while (f) {
+                String p = String(STORAGE_LEGACY_DIR) + "/" + f.name();
+                f.close();
+                LittleFS.remove(p);
+                f = oldRoot.openNextFile();
+            }
+            oldRoot.close();
+        }
+        LittleFS.rmdir(STORAGE_LEGACY_DIR);
+    }
+
+    scanExistingSegments();
 
     StorageStats stats = getStats();
-    Serial.printf("[INIT] StorageManager: LittleFS Mounted. Total: %u KB, Used: %u KB (%.1f%%), Records: %u, Files: %u\n",
-                  stats.totalBytes / 1024, stats.usedBytes / 1024, stats.usagePercent,
-                  stats.totalRecords, stats.fileCount);
+    if (Serial) {
+        Serial.printf("[INIT] StorageManager (CSV #v2 + 60s RAM Buffer): Free %u KB / %u KB | Pending: %u segs (%u B)\n",
+                      static_cast<unsigned>(stats.freeBytes / 1024),
+                      static_cast<unsigned>(stats.totalBytes / 1024),
+                      static_cast<unsigned>(stats.pendingSegments),
+                      static_cast<unsigned>(stats.pendingBytes));
+    }
+    return true;
+}
+
+void StorageManager::scanExistingSegments() {
+    _segments.clear();
+    _uiRingHead = 0;
+    _uiRingCount = 0;
+
+    if (!_fsReady) return;
+
+    File root = LittleFS.open(STORAGE_SEG_DIR);
+    if (!root || !root.isDirectory()) return;
+
+    std::vector<String> emptyFiles;
+    File file = root.openNextFile();
+    while (file) {
+        String name = file.name();
+        size_t sz = file.size();
+        file.close();
+
+        int pos = name.indexOf("seg_");
+        if (pos >= 0) {
+            uint16_t id = static_cast<uint16_t>(name.substring(pos + 4, pos + 9).toInt());
+            if (id > 0 && sz > CSV_V2_HEADER_LEN) {
+                SegmentMeta meta{};
+                meta.id      = id;
+                meta.bytes   = static_cast<uint32_t>(sz);
+                meta.records = static_cast<uint16_t>((sz - CSV_V2_HEADER_LEN) / 26 + 1);
+                _segments.push_back(meta);
+            } else if (sz <= CSV_V2_HEADER_LEN) {
+                emptyFiles.push_back(String(STORAGE_SEG_DIR) + "/" + name);
+            }
+        }
+        file = root.openNextFile();
+    }
+    root.close();
+
+    for (const auto& p : emptyFiles) {
+        LittleFS.remove(p);
+    }
+
+    std::sort(_segments.begin(), _segments.end(), [](const SegmentMeta& a, const SegmentMeta& b) {
+        return a.id < b.id;
+    });
+
+    if (!_segments.empty()) {
+        // Nạp tối đa 2 segment mới nhất vào bộ đệm hiển thị màn hình TFT
+        if (_segments.size() >= 2) {
+            loadRecentFromSegmentFile(getSegmentPath(_segments[_segments.size() - 2].id));
+        }
+        loadRecentFromSegmentFile(getSegmentPath(_segments.back().id));
+
+        // Đóng các segment phiên trước, cấp phát ID kế tiếp cho phiên mới
+        uint16_t maxId = _segments.back().id;
+        _activeSegmentId = (maxId < 65534) ? (maxId + 1) : 1;
+        _activeSegmentBytes = 0;
+    } else {
+        _activeSegmentId = 1;
+        _activeSegmentBytes = 0;
+    }
+
+    _statsDirty = true;
+}
+
+bool StorageManager::autoPurgeOldest() {
+    if (!_fsReady || _segments.empty()) return false;
+
+    // Không xóa segment đang mở ghi nếu nó là segment duy nhất
+    if (_segments.size() == 1 && _segments.front().id == _activeSegmentId) {
+        return false;
+    }
+
+    uint16_t oldestId = _segments.front().id;
+    uint32_t freedBytes = _segments.front().bytes;
+    String path = getSegmentPath(oldestId);
+
+    if (LittleFS.remove(path)) {
+        _segments.erase(_segments.begin());
+        _logOverflow = true; // Bật cờ LOG_OVERFLOW theo mục 3.2 BLE_PROTOCOL.md
+        _statsDirty = true;
+        if (Serial) {
+            Serial.printf("[STORAGE] FIFO Auto-Purge: Removed seg_%05u.csv (Freed %u B, LOG_OVERFLOW=1)\n",
+                          static_cast<unsigned>(oldestId), static_cast<unsigned>(freedBytes));
+        }
+        return true;
+    }
+    return false;
+}
+
+bool StorageManager::appendCsvRecord(const CsvRecord& rec, int16_t tzMinutes, bool flushImmediately) {
+    if (!_fsReady) return false;
+
+    // 1. Cập nhật ngay lập tức vào Ring-Buffer hiển thị TFT trong RAM (0 đọc/ghi Flash)
+    pushToUiRing(rec, tzMinutes);
+
+    // 2. Nạp vào bộ đệm ghi RAM 60s
+    char tmpRow[64];
+    size_t rowLen = formatCsvRow(rec, tmpRow, sizeof(tmpRow));
+    if (rowLen == 0) return false;
+
+    if (_ramCount < CSV_RAM_FLUSH_ROWS) {
+        _ramBuffer[_ramCount++] = rec;
+        _ramPendingBytes += static_cast<uint32_t>(rowLen);
+        _statsDirty = true;
+    }
+
+    // 3. Chỉ đánh thức Flash để ghi khi đã gom đủ 6 dòng (60 giây) hoặc có yêu cầu flush khẩn cấp
+    if (_ramCount >= CSV_RAM_FLUSH_ROWS || flushImmediately) {
+        return flushRamBuffer();
+    }
+    return true;
+}
+
+bool StorageManager::flushRamBuffer() {
+    if (!_fsReady || _ramCount == 0) return true;
+
+    // Kiểm tra dung lượng an toàn trước khi ghi
+    StorageStats st = getStats();
+    if (st.usagePercent >= STORAGE_PURGE_THRESHOLD) {
+        autoPurgeOldest();
+    }
+
+    // Format toàn bộ các dòng trong RAM (tối đa 6 dòng ~ 180 bytes) thành 1 khối duy nhất
+    char batchBuf[CSV_RAM_FLUSH_ROWS * 48 + 8];
+    size_t batchLen = 0;
+    uint8_t rowsToFlush = _ramCount;
+
+    for (uint8_t i = 0; i < rowsToFlush; i++) {
+        size_t n = formatCsvRow(_ramBuffer[i], batchBuf + batchLen, sizeof(batchBuf) - batchLen);
+        batchLen += n;
+    }
+
+    String path = getSegmentPath(_activeSegmentId);
+    bool isNewSegment = (_activeSegmentBytes == 0 && !LittleFS.exists(path));
+
+    File f = LittleFS.open(path, "a");
+    if (!f) {
+        if (Serial) Serial.printf("[ERR] StorageManager: Cannot open %s for append!\n", path.c_str());
+        return false;
+    }
+
+    size_t written = 0;
+    if (isNewSegment) {
+        written += f.write(reinterpret_cast<const uint8_t*>(CSV_V2_HEADER), strlen(CSV_V2_HEADER));
+    }
+    written += f.write(reinterpret_cast<const uint8_t*>(batchBuf), batchLen);
+    size_t finalSize = f.size();
+    f.close();
+
+    if (written == 0) return false;
+
+    // Cập nhật metadata segment trong RAM
+    _activeSegmentBytes = static_cast<uint32_t>(finalSize);
+    bool foundMeta = false;
+    for (auto& seg : _segments) {
+        if (seg.id == _activeSegmentId) {
+            seg.bytes = _activeSegmentBytes;
+            seg.records += rowsToFlush;
+            foundMeta = true;
+            break;
+        }
+    }
+    if (!foundMeta) {
+        SegmentMeta meta{};
+        meta.id      = _activeSegmentId;
+        meta.bytes   = _activeSegmentBytes;
+        meta.records = rowsToFlush;
+        _segments.push_back(meta);
+    }
+
+    // Reset bộ đệm RAM 60s
+    _ramCount = 0;
+    _ramPendingBytes = 0;
+    _statsDirty = true;
+
+    // Nếu segment hiện tại chạm ngưỡng ~16 KB (~600 bản ghi) -> Đóng segment và sang ID mới
+    if (_activeSegmentBytes >= CSV_SEGMENT_MAX_BYTES) {
+        _activeSegmentId = (_activeSegmentId < 65534) ? (_activeSegmentId + 1) : 1;
+        _activeSegmentBytes = 0;
+    }
 
     return true;
 }
 
-void StorageManager::scanExistingFiles() {
-    if (!_fsReady) return;
+void StorageManager::prepareForSync() {
+    // 1. Đẩy hết các bản ghi còn nằm trong RAM 60s xuống segment hiện tại
+    flushRamBuffer();
 
-    File root = LittleFS.open(STORAGE_DATA_DIR);
-    if (!root || !root.isDirectory()) return;
-
-    uint32_t maxIdx = 0;
-    size_t totalBytes = 0;
-    _totalRecordCount = 0;
-
-    File file = root.openNextFile();
-    while (file) {
-        String name = file.name();
-        // Kiểm tra định dạng rec_XXXXX.bin
-        int pos = name.indexOf("rec_");
-        if (pos >= 0) {
-            String numStr = name.substring(pos + 4, pos + 9);
-            uint32_t idx = numStr.toInt();
-            if (idx > maxIdx) {
-                maxIdx = idx;
-            }
-            size_t sz = file.size();
-            totalBytes += sz;
-            _totalRecordCount += (sz / sizeof(VitalPacket));
-        }
-        file = root.openNextFile();
-    }
-
-    if (maxIdx > 0) {
-        _currentFileIndex = maxIdx;
-        String curPath = getFilePath(_currentFileIndex);
-        if (LittleFS.exists(curPath)) {
-            File cur = LittleFS.open(curPath, "r");
-            if (cur) {
-                _recordsInCurrentFile = cur.size() / sizeof(VitalPacket);
-                cur.close();
-            }
-        }
-    } else {
-        _currentFileIndex = 1;
-        _recordsInCurrentFile = 0;
+    // 2. Đóng (seal) segment đang ghi theo mục 4.2 BLE_PROTOCOL.md để truyền đi bất biến kèm CRC-32
+    if (_activeSegmentBytes > 0) {
+        _activeSegmentId = (_activeSegmentId < 65534) ? (_activeSegmentId + 1) : 1;
+        _activeSegmentBytes = 0;
+        _statsDirty = true;
     }
 }
 
-bool StorageManager::autoPurgeOldest() {
-    if (!_fsReady) return false;
-
-    File root = LittleFS.open(STORAGE_DATA_DIR);
-    if (!root || !root.isDirectory()) return false;
-
-    uint32_t minIdx = 0xFFFFFFFF;
-    String oldestFile = "";
-
-    File file = root.openNextFile();
-    while (file) {
-        String name = file.name();
-        int pos = name.indexOf("rec_");
-        if (pos >= 0) {
-            String numStr = name.substring(pos + 4, pos + 9);
-            uint32_t idx = numStr.toInt();
-            if (idx < minIdx) {
-                minIdx = idx;
-                oldestFile = String(STORAGE_DATA_DIR) + "/" + name;
-            }
+bool StorageManager::getOldestPendingSegment(uint16_t* outSegId, String* outPath, uint32_t* outBytes) const {
+    for (const auto& seg : _segments) {
+        // Chỉ lấy các segment đã đóng (hoặc bất kỳ segment hợp lệ nào trên đĩa sau khi prepareForSync)
+        if (seg.id != _activeSegmentId || _activeSegmentBytes == 0) {
+            if (outSegId)  *outSegId  = seg.id;
+            if (outPath)   *outPath   = getSegmentPath(seg.id);
+            if (outBytes)  *outBytes  = seg.bytes;
+            return true;
         }
-        file = root.openNextFile();
     }
-
-    // Không xóa file đang ghi hiện tại nếu đó là file duy nhất
-    if (minIdx != 0xFFFFFFFF && minIdx < _currentFileIndex) {
-        size_t sz = 0;
-        File old = LittleFS.open(oldestFile, "r");
-        if (old) {
-            sz = old.size();
-            old.close();
-        }
-        LittleFS.remove(oldestFile);
-        if (_totalRecordCount >= (sz / sizeof(VitalPacket))) {
-            _totalRecordCount -= (sz / sizeof(VitalPacket));
-        }
-        Serial.printf("[STORAGE] FIFO Auto-Purge: Removed oldest block %s (Freed %u B)\n",
-                      oldestFile.c_str(), sz);
-        return true;
-    }
-
     return false;
 }
 
-bool StorageManager::saveRecord(const VitalPacket& packet) {
+bool StorageManager::deleteSegment(uint16_t segmentId) {
     if (!_fsReady) return false;
 
-    // 1. Kiểm tra ngưỡng an toàn bộ nhớ (Auto-Purge Threshold 85%)
-    StorageStats stats = getStats();
-    if (stats.usagePercent >= STORAGE_PURGE_THRESHOLD) {
-        autoPurgeOldest();
+    String path = getSegmentPath(segmentId);
+    bool removed = false;
+    if (LittleFS.exists(path)) {
+        removed = LittleFS.remove(path);
     }
 
-    // 2. Chuyển sang block file mới nếu file hiện tại đã đầy số lượng bản ghi
-    if (_recordsInCurrentFile >= STORAGE_RECORDS_PER_FILE) {
-        _currentFileIndex++;
-        _recordsInCurrentFile = 0;
-    }
-
-    // 3. Ghi 10 bytes vào cuối file nhị phân
-    String path = getFilePath(_currentFileIndex);
-    File f = LittleFS.open(path, "a");
-    if (!f) {
-        Serial.printf("[ERR] StorageManager: Failed to open %s for append!\n", path.c_str());
-        return false;
-    }
-
-    size_t written = f.write(reinterpret_cast<const uint8_t*>(&packet), sizeof(VitalPacket));
-    f.close();
-
-    if (written == sizeof(VitalPacket)) {
-        _recordsInCurrentFile++;
-        _totalRecordCount++;
-        return true;
-    }
-
-    return false;
-}
-
-size_t StorageManager::getRecentRecords(VitalPacket* buffer, size_t maxCount, size_t offset) {
-    if (!_fsReady || buffer == nullptr || maxCount == 0) return 0;
-
-    size_t recordsCollected = 0;
-    size_t skipped = 0;
-    uint32_t fileIdx = _currentFileIndex;
-
-    // Đọc lùi từ block file mới nhất trở về trước
-    while (recordsCollected < maxCount && fileIdx >= 1) {
-        String path = getFilePath(fileIdx);
-        if (LittleFS.exists(path)) {
-            File f = LittleFS.open(path, "r");
-            if (f) {
-                size_t numInFile = f.size() / sizeof(VitalPacket);
-                if (numInFile > 0) {
-                    for (int i = static_cast<int>(numInFile) - 1; i >= 0 && recordsCollected < maxCount; i--) {
-                        if (skipped < offset) {
-                            skipped++;
-                            continue;
-                        }
-                        f.seek(i * sizeof(VitalPacket));
-                        VitalPacket pkt;
-                        if (f.read(reinterpret_cast<uint8_t*>(&pkt), sizeof(VitalPacket)) == sizeof(VitalPacket)) {
-                            buffer[recordsCollected++] = pkt;
-                        }
-                    }
-                }
-                f.close();
-            }
+    for (auto it = _segments.begin(); it != _segments.end(); ++it) {
+        if (it->id == segmentId) {
+            _segments.erase(it);
+            removed = true;
+            break;
         }
-        if (fileIdx == 1) break;
-        fileIdx--;
     }
 
-    return recordsCollected;
+    // BLE_PROTOCOL.md mục 3.2: Cờ LOG_OVERFLOW tự tắt khi đã đồng bộ hết toàn bộ segment
+    if (_segments.empty() && _ramCount == 0) {
+        _logOverflow = false;
+    }
+
+    _statsDirty = true;
+    return removed;
 }
 
-size_t StorageManager::dumpAllRecords(std::function<bool(const VitalPacket&)> packetCallback) {
-    if (!_fsReady || !packetCallback) return 0;
+size_t StorageManager::getRecentRecords(VitalPacket* buffer, size_t maxCount, size_t offset) const {
+    if (!buffer || maxCount == 0 || offset >= _uiRingCount) return 0;
 
     size_t count = 0;
-    for (uint32_t i = 1; i <= _currentFileIndex; i++) {
-        String path = getFilePath(i);
-        if (LittleFS.exists(path)) {
-            File f = LittleFS.open(path, "r");
-            if (f) {
-                while (f.available() >= sizeof(VitalPacket)) {
-                    VitalPacket pkt;
-                    if (f.read(reinterpret_cast<uint8_t*>(&pkt), sizeof(VitalPacket)) == sizeof(VitalPacket)) {
-                        count++;
-                        if (!packetCallback(pkt)) {
-                            f.close();
-                            return count;
-                        }
-                    }
-                }
-                f.close();
-            }
-        }
+    // Duyệt ngược từ bản ghi mới nhất trong _uiRing trở về trước (O(1) RAM, 0 đọc Flash)
+    for (size_t i = offset; i < _uiRingCount && count < maxCount; i++) {
+        size_t idx = (_uiRingHead + UI_RING_CAPACITY - 1 - i) % UI_RING_CAPACITY;
+        buffer[count++] = _uiRing[idx];
     }
     return count;
 }
 
 StorageStats StorageManager::getStats() {
-    StorageStats stats;
-    if (!_fsReady) return stats;
+    if (!_fsReady) return StorageStats();
+    if (!_statsDirty) return _cachedStats;
 
+    StorageStats stats;
     stats.totalBytes = LittleFS.totalBytes();
     stats.usedBytes  = LittleFS.usedBytes();
     stats.freeBytes  = (stats.totalBytes > stats.usedBytes) ? (stats.totalBytes - stats.usedBytes) : 0;
-    stats.usagePercent = (stats.totalBytes > 0) ? 
+    stats.usagePercent = (stats.totalBytes > 0) ?
                          (static_cast<float>(stats.usedBytes) / static_cast<float>(stats.totalBytes) * 100.0f) : 0.0f;
-    stats.totalRecords = _totalRecordCount;
 
-    // Tính toán thời gian còn lưu trữ được (dựa trên chu kỳ lưu thông thường STORAGE_INTERVAL_NORMAL)
-    // Mỗi bản ghi: 10 bytes. Số bản ghi mỗi ngày = 86400 / (chu kỳ tính bằng giây)
-    float samplesPerDay = 86400.0f / (static_cast<float>(STORAGE_INTERVAL_NORMAL) / 1000.0f);
-    float bytesPerDay = samplesPerDay * sizeof(VitalPacket);
-    stats.estDaysRemaining = (bytesPerDay > 0) ? (static_cast<float>(stats.freeBytes) / bytesPerDay) : 0.0f;
-
-    // Đếm số block file hiện có
-    File root = LittleFS.open(STORAGE_DATA_DIR);
-    if (root && root.isDirectory()) {
-        File f = root.openNextFile();
-        while (f) {
-            stats.fileCount++;
-            f = root.openNextFile();
-        }
+    uint32_t diskPendingBytes = 0;
+    size_t   diskRecords = 0;
+    for (const auto& seg : _segments) {
+        diskPendingBytes += seg.bytes;
+        diskRecords      += seg.records;
     }
 
-    return stats;
+    stats.fileCount       = static_cast<uint16_t>(_segments.size());
+    stats.pendingSegments = static_cast<uint16_t>(_segments.size() + ((_ramCount > 0 && _activeSegmentBytes == 0) ? 1 : 0));
+    stats.pendingBytes    = diskPendingBytes + _ramPendingBytes +
+                            ((_ramCount > 0 && _activeSegmentBytes == 0) ? static_cast<uint32_t>(strlen(CSV_V2_HEADER)) : 0);
+    stats.totalRecords    = std::max<size_t>(diskRecords + _ramCount, _uiRingCount);
+
+    // Ước tính số ngày lưu trữ (cửa sổ 10s = 8640 mẫu/ngày * ~27 bytes = ~233 KB/ngày nếu đeo 24/24)
+    constexpr float BYTES_PER_DAY_24H = (86400.0f / 10.0f) * 27.0f;
+    stats.estDaysRemaining = (stats.freeBytes > 0) ? (static_cast<float>(stats.freeBytes) / BYTES_PER_DAY_24H) : 0.0f;
+
+    _cachedStats = stats;
+    _statsDirty  = false;
+    return _cachedStats;
 }
 
 bool StorageManager::clearAllData() {
     if (!_fsReady) return false;
 
-    File root = LittleFS.open(STORAGE_DATA_DIR);
-    if (!root || !root.isDirectory()) return false;
-
-    File file = root.openNextFile();
-    while (file) {
-        String path = String(STORAGE_DATA_DIR) + "/" + file.name();
-        LittleFS.remove(path);
-        file = root.openNextFile();
+    File root = LittleFS.open(STORAGE_SEG_DIR);
+    if (root && root.isDirectory()) {
+        File file = root.openNextFile();
+        while (file) {
+            String path = String(STORAGE_SEG_DIR) + "/" + file.name();
+            file.close();
+            LittleFS.remove(path);
+            file = root.openNextFile();
+        }
+        root.close();
     }
 
-    _currentFileIndex = 1;
-    _recordsInCurrentFile = 0;
-    _totalRecordCount = 0;
-    Serial.println("[STORAGE] All vital records cleared from LittleFS.");
+    _segments.clear();
+    _activeSegmentId    = 1;
+    _activeSegmentBytes = 0;
+    _ramCount           = 0;
+    _ramPendingBytes    = 0;
+    _uiRingHead         = 0;
+    _uiRingCount        = 0;
+    _logOverflow        = false;
+    _statsDirty         = true;
+
+    if (Serial) Serial.println("[STORAGE] CLEAR_LOG: All CSV segments & RAM buffers cleared.");
     return true;
 }

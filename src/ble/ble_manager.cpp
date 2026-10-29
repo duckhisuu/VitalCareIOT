@@ -1,72 +1,130 @@
 #include "ble_manager.h"
+#include <esp_mac.h>
+#include <esp_rom_crc.h>
 #include "storage/storage_manager.h"
 
 BleManager::BleManager()
-    : _pServer(nullptr),
+    : _deviceName{0},
+      _pServer(nullptr),
       _pService(nullptr),
       _pCharLive(nullptr),
       _pCharControl(nullptr),
-      _pCharTime(nullptr),
+      _pCharSync(nullptr),
+      _pCharStatus(nullptr),
       _deviceConnected(false),
       _oldDeviceConnected(false),
       _justConnected(false),
-      _pendingHistorySync(false),
+      _disconnectTimeMs(0),
+      _cmdSetTime(false),
+      _pendingEpochUtc(0),
+      _pendingTzMinutes(DEFAULT_TZ_MINUTES),
+      _cmdSyncStart(false),
+      _cmdSyncAck(false),
+      _ackedSegmentId(0),
+      _cmdSyncAbort(false),
+      _cmdClearLog(false),
+      _syncState(SyncState::IDLE),
+      _syncSegId(0),
+      _syncChunkIdx(0),
+      _syncTotalBytes(0),
+      _syncCrc32(0),
+      _lastChunkSentMs(0),
+      _ackWaitStartMs(0),
+      _lastSentStatus{},
+      _lastStatusNotifyMs(0),
+      _statusDirty(true),
       _storageMgr(nullptr),
       _timeSyncCallback(nullptr) {}
 
-bool BleManager::begin(const char* deviceName) {
-    Serial.printf("[BLE] Initializing BLE Server with name: %s\n", deviceName);
+bool BleManager::begin(const char* devicePrefix) {
+    // 1. Tạo tên quảng bá động `VitalCare-XXXX` từ 4 ký tự hex cuối của địa chỉ MAC Bluetooth (Mục 1 BLE_PROTOCOL.md)
+    uint8_t mac[6] = {0};
+    esp_read_mac(mac, ESP_MAC_BT);
+    const char* prefix = (devicePrefix && devicePrefix[0] != '\0') ? devicePrefix : BLE_DEVICE_PREFIX;
+    snprintf(_deviceName, sizeof(_deviceName), "%s-%02X%02X", prefix, mac[4], mac[5]);
 
-    // 1. Khởi tạo thiết bị Bluetooth Low Energy
-    BLEDevice::init(deviceName);
+    if (Serial) {
+        Serial.printf("[BLE] Initializing BLE Protocol v%u as '%s' (MTU=%u, TX=0dBm)\n",
+                      BLE_PROTOCOL_VERSION, _deviceName, BLE_TARGET_MTU);
+    }
 
-    // 2. Tạo GATT Server & gán Callbacks
+    // 2. Khởi tạo BLE Stack, cấu hình MTU = 185 bytes & công suất phát 0 dBm tiết kiệm ~70% dòng đỉnh RF
+    BLEDevice::init(_deviceName);
+    BLEDevice::setMTU(BLE_TARGET_MTU);
+    BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_DEFAULT);
+    BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_ADV);
+    BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_CONN_HDL0);
+
+    // 3. Tạo GATT Server & Service (numHandles = 24 để chứa đủ 4 Characteristics + 3 BLE2902 Descriptors)
     _pServer = BLEDevice::createServer();
     _pServer->setCallbacks(this);
+    _pService = _pServer->createService(BLEUUID(BLE_SERVICE_UUID), 24);
 
-    // 3. Tạo Custom IoMT Service (128-bit UUID)
-    _pService = _pServer->createService(BLE_SERVICE_UUID);
-
-    // 4. Tạo Characteristic 1: Adaptive Telemetry (10-byte VitalPacket: 5 phút bình thường / 1 giây khẩn cấp)
+    // 4. Characteristic `live` (06b40002): READ, NOTIFY — 16 bytes realtime mỗi giây
     _pCharLive = _pService->createCharacteristic(
         BLE_CHAR_LIVE_UUID,
         BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
     );
     _pCharLive->addDescriptor(new BLE2902());
+    BleLivePacket initLive{};
+    initLive.temperatureX100 = BLE_TEMP_INVALID_VALUE;
+    initLive.flags = BleSampleFlags::TIME_INVALID | BleSampleFlags::TEMP_INVALID |
+                     BleSampleFlags::BIO_INVALID  | BleSampleFlags::SPO2_INVALID;
+    _pCharLive->setValue(reinterpret_cast<uint8_t*>(&initLive), sizeof(BleLivePacket));
 
-    // 5. Tạo Characteristic 2: History Sync & Control (Lệnh Store-and-Forward & Batch dump)
+    // 5. Characteristic `control` (06b40003): WRITE, WRITE_NR — Lệnh điều khiển từ App Flutter
     _pCharControl = _pService->createCharacteristic(
         BLE_CHAR_CTRL_UUID,
-        BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_NOTIFY
+        BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR
     );
-    _pCharControl->addDescriptor(new BLE2902());
     _pCharControl->setCallbacks(this);
 
-    // 6. Tạo Characteristic 3: Time Sync (Đồng bộ thời gian Unix Epoch từ điện thoại)
-    _pCharTime = _pService->createCharacteristic(
-        BLE_CHAR_TIME_UUID,
-        BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+    // 6. Characteristic `sync` (06b40004): NOTIFY — Truyền dữ liệu đồng bộ batch CSV #v2
+    _pCharSync = _pService->createCharacteristic(
+        BLE_CHAR_SYNC_UUID,
+        BLECharacteristic::PROPERTY_NOTIFY
     );
-    _pCharTime->addDescriptor(new BLE2902());
-    _pCharTime->setCallbacks(this);
+    _pCharSync->addDescriptor(new BLE2902());
 
-    // 7. Khởi chạy GATT Service
+    // 7. Characteristic `status` (06b40005): READ, NOTIFY — 19 bytes trạng thái thiết bị
+    _pCharStatus = _pService->createCharacteristic(
+        BLE_CHAR_STATUS_UUID,
+        BLECharacteristic::PROPERTY_READ | BLECharacteristic::PROPERTY_NOTIFY
+    );
+    _pCharStatus->addDescriptor(new BLE2902());
+    BleStatusPacket initStatus{};
+    initStatus.protocolVersion = BLE_PROTOCOL_VERSION;
+    initStatus.tzMinutes       = DEFAULT_TZ_MINUTES;
+    if (_storageMgr) {
+        StorageStats st = _storageMgr->getStats();
+        initStatus.pendingSegments = st.pendingSegments;
+        initStatus.pendingBytes    = st.pendingBytes;
+        initStatus.fsFreeBytes     = static_cast<uint32_t>(st.freeBytes);
+    }
+    _pCharStatus->setValue(reinterpret_cast<uint8_t*>(&initStatus), sizeof(BleStatusPacket));
+    _lastSentStatus = initStatus;
+
+    // 8. Khởi chạy GATT Service & phát sóng Advertising tiết kiệm điện (160ms - 320ms)
     _pService->start();
 
-    // 8. Cấu hình & Bắt đầu Advertising tương thích iOS
     BLEAdvertising* pAdvertising = BLEDevice::getAdvertising();
     pAdvertising->addServiceUUID(BLE_SERVICE_UUID);
     pAdvertising->setScanResponse(true);
-    pAdvertising->setMinPreferred(0x06); // Thông số tối ưu tương thích kết nối iOS
-    pAdvertising->setMinPreferred(0x12);
+    pAdvertising->setMinInterval(0x0100); // 160ms
+    pAdvertising->setMaxInterval(0x0200); // 320ms
+    pAdvertising->setMinPreferred(0x0C);  // 15ms connection interval (tối ưu tốc độ đồng bộ 185-MTU)
+    pAdvertising->setMaxPreferred(0x18);  // 30ms connection interval
     BLEDevice::startAdvertising();
 
-    Serial.println("[OK] BLE Advertising active. Ready for iOS / nRF Connect pairing.");
+    if (Serial) {
+        Serial.printf("[OK] BLE Advertising active: '%s' | Service: %s\n", _deviceName, BLE_SERVICE_UUID);
+    }
     return true;
 }
 
 void BleManager::stop() {
-    Serial.println("[BLE] Stopping BLE stack before shutdown...");
+    abortActiveSync("System shutdown");
+    if (Serial) Serial.println("[BLE] Stopping BLE stack before Deep Sleep...");
     if (_pServer) {
         BLEDevice::getAdvertising()->stop();
     }
@@ -77,160 +135,334 @@ void BleManager::stop() {
 
 void BleManager::onConnect(BLEServer* pServer) {
     _deviceConnected = true;
-    _justConnected = true;
-    Serial.println("\n[BLE] >>> Mobile Client (iOS / Android) Connected! <<<");
-    Serial.println("[BLE] Connection ready. Initial vital packet will be dispatched immediately.");
+    _justConnected   = true;
+    _statusDirty     = true;
+    if (Serial) {
+        Serial.println("\n[BLE] >>> Flutter App / Mobile Client Connected! <<<");
+    }
 }
 
 void BleManager::onDisconnect(BLEServer* pServer) {
-    _deviceConnected = false;
-    Serial.println("\n[BLE] >>> iOS Client Disconnected. <<<");
+    _deviceConnected  = false;
+    _disconnectTimeMs = millis();
+    if (Serial) {
+        Serial.println("\n[BLE] >>> Mobile Client Disconnected. <<<");
+    }
 }
 
 void BleManager::onWrite(BLECharacteristic* pCharacteristic) {
+    if (!pCharacteristic) return;
+
     std::string rxValue = pCharacteristic->getValue();
     size_t len = rxValue.length();
     if (len == 0) return;
 
-    // 1. Nhận lệnh điều khiển qua Control Characteristic
-    if (pCharacteristic == _pCharControl) {
-        uint8_t cmd = static_cast<uint8_t>(rxValue[0]);
-        Serial.printf("[BLE] Received Control Command: 0x%02X\n", cmd);
+    const uint8_t* data = reinterpret_cast<const uint8_t*>(rxValue.data());
+    uint8_t opcode = data[0];
 
-        if (cmd == 0x01) {
-            // Lệnh 0x01: Yêu cầu đồng bộ toàn bộ lịch sử (CMD_SYNC_HISTORY)
-            _pendingHistorySync = true;
-            Serial.println("[BLE] Triggered Store-and-Forward History Sync.");
-        } else if (cmd == 0x02 && _storageMgr) {
-            // Lệnh 0x02: Yêu cầu lấy thông số bộ nhớ (CMD_GET_STATS)
-            StorageStats stats = _storageMgr->getStats();
-            uint8_t resp[6];
-            resp[0] = 0x02;
-            resp[1] = static_cast<uint8_t>(stats.usagePercent);
-            uint32_t recs = static_cast<uint32_t>(stats.totalRecords);
-            memcpy(&resp[2], &recs, 4);
-            _pCharControl->setValue(resp, 6);
-            _pCharControl->notify();
-        } else if (cmd == 0x03 && _storageMgr) {
-            // Lệnh 0x03: Xóa lịch sử (CMD_CLEAR_HISTORY)
-            _storageMgr->clearAllData();
-            uint8_t resp[2] = {0x03, 0x00}; // 0x00: Thành công
-            _pCharControl->setValue(resp, 2);
-            _pCharControl->notify();
-            Serial.println("[BLE] History cleared via BLE command.");
-        }
-    }
-    // 2. Nhận đồng bộ thời gian từ iPhone qua Time Sync Characteristic
-    else if (pCharacteristic == _pCharTime) {
-        uint32_t unixTime = 0;
-
-        // Trường hợp A: Nhận chuỗi ký tự ASCII (VD test qua nRF Connect Text mode "1730045678" hoặc JS Date.now() "1730045678000")
-        if (len >= 10 && rxValue[0] >= '0' && rxValue[0] <= '9') {
-            uint64_t val = strtoull(rxValue.c_str(), nullptr, 10);
-            if (val > 1000000000000ULL) {
-                unixTime = static_cast<uint32_t>(val / 1000ULL); // Đổi milliseconds -> seconds
-            } else if (val >= 1700000000ULL) {
-                unixTime = static_cast<uint32_t>(val);
+    switch (static_cast<BleCtrlOpcode>(opcode)) {
+        case BleCtrlOpcode::SET_TIME: {
+            // Mục 3.3: [0x01][u32 epochUtc LE][i16 tzMinutes LE] (7 bytes)
+            // Hỗ trợ mở rộng nếu gửi 5 bytes [0x01][u32 epochUtc LE] khi debug bằng nRF Connect
+            if (len >= 7) {
+                uint32_t epochUtc = 0;
+                int16_t  tzMin    = DEFAULT_TZ_MINUTES;
+                memcpy(&epochUtc, data + 1, sizeof(uint32_t));
+                memcpy(&tzMin,    data + 5, sizeof(int16_t));
+                _pendingEpochUtc  = epochUtc;
+                _pendingTzMinutes = tzMin;
+                _cmdSetTime       = true;
+            } else if (len >= 5) {
+                uint32_t epochUtc = 0;
+                memcpy(&epochUtc, data + 1, sizeof(uint32_t));
+                _pendingEpochUtc  = epochUtc;
+                _pendingTzMinutes = DEFAULT_TZ_MINUTES;
+                _cmdSetTime       = true;
             }
+            break;
         }
-        // Trường hợp B: Nhận 4 bytes nhị phân uint32 (Hỗ trợ cả Little-Endian và Big-Endian)
-        else if (len >= 4) {
-            uint32_t rawVal = 0;
-            memcpy(&rawVal, rxValue.data(), 4);
 
-            // Năm 2024 - 2035 có Unix timestamp trong khoảng 0x65xxxxxx đến 0x7Axxxxxx.
-            // Nếu byte đầu tiên (b0) nằm trong dải 0x60 - 0x80 -> Client gửi theo Big-Endian (Network Byte Order)
-            uint8_t b0 = static_cast<uint8_t>(rxValue[0]);
+        case BleCtrlOpcode::SYNC_START:
+            _cmdSyncStart = true;
+            break;
 
-            if (b0 >= 0x60 && b0 <= 0x80) {
-                unixTime = (static_cast<uint32_t>(static_cast<uint8_t>(rxValue[0])) << 24) |
-                           (static_cast<uint32_t>(static_cast<uint8_t>(rxValue[1])) << 16) |
-                           (static_cast<uint32_t>(static_cast<uint8_t>(rxValue[2])) << 8)  |
-                           (static_cast<uint32_t>(static_cast<uint8_t>(rxValue[3])));
-            } else {
-                unixTime = rawVal; // Little-Endian thông thường
+        case BleCtrlOpcode::SYNC_ACK:
+            // Mục 3.3: [0x03][u16 segmentId LE] (3 bytes)
+            if (len >= 3) {
+                uint16_t segId = 0;
+                memcpy(&segId, data + 1, sizeof(uint16_t));
+                _ackedSegmentId = segId;
+                _cmdSyncAck     = true;
             }
-        }
+            break;
 
-        if (unixTime >= 1700000000 && unixTime <= 2100000000) {
-            Serial.printf("[BLE] Valid Unix Timestamp parsed from client: %u\n", unixTime);
-            if (_timeSyncCallback) {
-                _timeSyncCallback(unixTime);
+        case BleCtrlOpcode::SYNC_ABORT:
+            _cmdSyncAbort = true;
+            break;
+
+        case BleCtrlOpcode::CLEAR_LOG:
+            _cmdClearLog = true;
+            break;
+
+        default:
+            if (Serial) {
+                Serial.printf("[BLE] Unknown control opcode: 0x%02X (len=%u)\n", opcode, static_cast<unsigned>(len));
             }
-            // Ghi lại timestamp đã đồng bộ vào characteristic để Client có thể Read kiểm tra
-            _pCharTime->setValue(reinterpret_cast<uint8_t*>(&unixTime), 4);
-        } else {
-            Serial.printf("[BLE] [WARN] Invalid Time Sync payload received (length=%u bytes)\n", (unsigned int)len);
-        }
+            break;
     }
 }
 
-bool BleManager::sendLivePacket(const VitalPacket& packet) {
-    if (!_deviceConnected || !_pCharLive) return false;
+bool BleManager::sendLivePacket(const BleLivePacket& packet) {
+    if (!_pCharLive) return false;
 
-    uint8_t pktBuf[sizeof(VitalPacket)];
-    memcpy(pktBuf, &packet, sizeof(VitalPacket));
-    _pCharLive->setValue(pktBuf, sizeof(VitalPacket));
+    uint8_t buf[sizeof(BleLivePacket)];
+    memcpy(buf, &packet, sizeof(BleLivePacket));
+    _pCharLive->setValue(buf, sizeof(BleLivePacket));
+
+    if (!_deviceConnected) return false;
     _pCharLive->notify();
-
-    bool isRealtime = (packet.statusFlags & (1 << 6)) != 0;
-    bool isPeriodic = (packet.statusFlags & (1 << 7)) != 0;
-
-    if (isRealtime) {
-        Serial.printf("[BLE-NOTIFY] [ALERT-REALTIME 1Hz] Sent: HR=%d bpm | SpO2=%d%% | Temp=%.2fC | EWS=%d\n",
-                      packet.heartRate, packet.spO2, packet.tempCenti / 100.0f, packet.ewsScore);
-    } else if (isPeriodic) {
-        Serial.printf("[BLE-NOTIFY] [5-MIN PERIODIC] Sent snapshot to Mobile App -> Spring Boot BE (HR=%d, SpO2=%d%%, Temp=%.2fC)\n",
-                      packet.heartRate, packet.spO2, packet.tempCenti / 100.0f);
-    }
     return true;
 }
 
-void BleManager::processHistorySync() {
-    if (!_deviceConnected || !_storageMgr || !_pCharControl) {
-        _pendingHistorySync = false;
+bool BleManager::updateStatusPacket(const BleStatusPacket& status, bool forceNotify) {
+    if (!_pCharStatus) return false;
+
+    // Luôn cập nhật giá trị nền để lệnh READ status (19 bytes) từ App trả về tức thì
+    uint8_t buf[sizeof(BleStatusPacket)];
+    memcpy(buf, &status, sizeof(BleStatusPacket));
+    _pCharStatus->setValue(buf, sizeof(BleStatusPacket));
+
+    if (!_deviceConnected) return false;
+
+    uint32_t now = millis();
+    bool stateChanged = (status.flags           != _lastSentStatus.flags) ||
+                        (status.pendingSegments != _lastSentStatus.pendingSegments) ||
+                        (status.battery         != _lastSentStatus.battery) ||
+                        (status.tzMinutes       != _lastSentStatus.tzMinutes);
+
+    // Mục 3.2 BLE_PROTOCOL.md: Gửi notify khi trạng thái thay đổi, và ít nhất 5 giây một lần
+    if (forceNotify || _statusDirty || stateChanged || (now - _lastStatusNotifyMs >= BLE_STATUS_INTERVAL_MS)) {
+        _pCharStatus->notify();
+        _lastSentStatus     = status;
+        _lastStatusNotifyMs = now;
+        _statusDirty        = false;
+        return true;
+    }
+    return false;
+}
+
+void BleManager::abortActiveSync(const char* reason) {
+    if (_syncFile) {
+        _syncFile.close();
+    }
+    if (_syncState != SyncState::IDLE) {
+        if (Serial && reason) {
+            Serial.printf("[BLE-SYNC] Sync stopped (%s). Un-ACKed segments preserved.\n", reason);
+        }
+        _syncState   = SyncState::IDLE;
+        _statusDirty = true;
+    }
+}
+
+void BleManager::startNextSegmentOrFinish() {
+    if (!_deviceConnected || !_storageMgr || !_pCharSync) {
+        abortActiveSync("Not ready");
         return;
     }
 
-    Serial.println("[BLE] Initiating Store-and-Forward binary dump over BLE...");
+    uint16_t segId    = 0;
+    String   segPath;
+    uint32_t segBytes = 0;
 
-    size_t sentCount = _storageMgr->dumpAllRecords([this](const VitalPacket& pkt) -> bool {
-        if (!_deviceConnected) return false;
+    while (_storageMgr->getOldestPendingSegment(&segId, &segPath, &segBytes)) {
+        if (_syncFile) {
+            _syncFile.close();
+        }
+        _syncFile = LittleFS.open(segPath, "r");
+        if (!_syncFile) {
+            // Phòng vệ nếu file rỗng/lỗi metadata -> bỏ qua để không kẹt hàng đợi
+            _storageMgr->deleteSegment(segId);
+            continue;
+        }
 
-        uint8_t pktBuf[sizeof(VitalPacket)];
-        memcpy(pktBuf, &pkt, sizeof(VitalPacket));
-        _pCharControl->setValue(pktBuf, sizeof(VitalPacket));
-        _pCharControl->notify();
-        delay(15); // Nhịp nghỉ 15ms chống tràn bộ đệm BLE stack trên ESP32
-        return true;
-    });
+        _syncSegId      = segId;
+        _syncChunkIdx   = 0;
+        _syncTotalBytes = 0;
+        _syncCrc32      = 0;
+        _syncState      = SyncState::STREAMING;
+        _statusDirty    = true;
 
-    // Gửi gói kết thúc (EOF flag: 0xFF)
-    if (_deviceConnected) {
-        uint8_t eof[2] = {0xFF, 0x00};
-        _pCharControl->setValue(eof, 2);
-        _pCharControl->notify();
+        if (Serial) {
+            Serial.printf("[BLE-SYNC] Streaming %s (segId=%u, expected=%u B)...\n",
+                          segPath.c_str(), static_cast<unsigned>(segId), static_cast<unsigned>(segBytes));
+        }
+        return;
     }
 
-    Serial.printf("[BLE] History sync completed. Streamed %u records to client.\n", sentCount);
-    _pendingHistorySync = false;
+    // Đã gửi hết toàn bộ các segment chờ đồng bộ -> Gửi gói SYNC_DONE (type = 2, 5 bytes)
+    BleSyncHeader doneHdr{
+        0,
+        0,
+        static_cast<uint8_t>(BleSyncChunkType::SYNC_DONE)
+    };
+    _pCharSync->setValue(reinterpret_cast<uint8_t*>(&doneHdr), sizeof(BleSyncHeader));
+    _pCharSync->notify();
+
+    _syncState   = SyncState::IDLE;
+    _statusDirty = true;
+    if (Serial) {
+        Serial.println("[BLE-SYNC] All segments synced -> Sent SYNC_DONE.");
+    }
+}
+
+void BleManager::streamNextChunk() {
+    if (!_deviceConnected || !_pCharSync || !_syncFile) {
+        abortActiveSync("Connection/file lost during stream");
+        return;
+    }
+
+    uint32_t now = millis();
+    if (now - _lastChunkSentMs < 8) {
+        return; // Điều tiết nhịp notify >= 8ms chống nghẽn hàng đợi Bluedroid TX
+    }
+
+    // Mục 3.4: Payload DATA tối đa (MTU - 8) bytes = MTU - 3 (ATT Notify) - 5 (BleSyncHeader)
+    uint16_t peerMtu = _pServer ? _pServer->getPeerMTU(_pServer->getConnId()) : 23;
+    if (peerMtu < 23) peerMtu = 23;
+    if (peerMtu > BLE_TARGET_MTU) peerMtu = BLE_TARGET_MTU;
+    size_t maxPayload = static_cast<size_t>(peerMtu - 8);
+
+    uint8_t txBuf[BLE_TARGET_MTU];
+    size_t bytesRead = _syncFile.read(txBuf + sizeof(BleSyncHeader), maxPayload);
+
+    if (bytesRead > 0) {
+        BleSyncHeader hdr{
+            _syncSegId,
+            _syncChunkIdx,
+            static_cast<uint8_t>(BleSyncChunkType::DATA)
+        };
+        memcpy(txBuf, &hdr, sizeof(BleSyncHeader));
+
+        // Cộng dồn CRC-32 chuẩn IEEE 802.3 / zlib bằng bảng tra phần cứng ROM ESP32-S3
+        _syncCrc32 = esp_rom_crc32_le(_syncCrc32, txBuf + sizeof(BleSyncHeader), static_cast<uint32_t>(bytesRead));
+        _syncTotalBytes += static_cast<uint32_t>(bytesRead);
+        _syncChunkIdx++;
+
+        _pCharSync->setValue(txBuf, sizeof(BleSyncHeader) + bytesRead);
+        _pCharSync->notify();
+        _lastChunkSentMs = now;
+    } else {
+        // Đã đọc hết file segment -> Đóng file và gửi gói SEGMENT_END (5B header + 4B totalBytes + 4B crc32 = 13B)
+        _syncFile.close();
+
+        uint8_t endPkt[sizeof(BleSyncHeader) + 8];
+        BleSyncHeader endHdr{
+            _syncSegId,
+            _syncChunkIdx,
+            static_cast<uint8_t>(BleSyncChunkType::SEGMENT_END)
+        };
+        memcpy(endPkt,     &endHdr,          sizeof(BleSyncHeader));
+        memcpy(endPkt + 5, &_syncTotalBytes, sizeof(uint32_t));
+        memcpy(endPkt + 9, &_syncCrc32,      sizeof(uint32_t));
+
+        _pCharSync->setValue(endPkt, sizeof(endPkt));
+        _pCharSync->notify();
+
+        _lastChunkSentMs = now;
+        _ackWaitStartMs  = now;
+        _syncState       = SyncState::WAIT_ACK;
+
+        if (Serial) {
+            Serial.printf("[BLE-SYNC] Sent SEGMENT_END (seg=%u, chunks=%u, bytes=%u, crc32=0x%08X). Waiting ACK...\n",
+                          static_cast<unsigned>(_syncSegId),
+                          static_cast<unsigned>(_syncChunkIdx),
+                          static_cast<unsigned>(_syncTotalBytes),
+                          _syncCrc32);
+        }
+    }
 }
 
 void BleManager::update() {
-    // 1. Quản lý tự động khởi động lại Advertising khi ngắt kết nối
+    uint32_t now = millis();
+
+    // 1. Xử lý ngắt kết nối & tự động phát lại Advertising (không dùng delay() làm khựng vòng lặp chính)
     if (!_deviceConnected && _oldDeviceConnected) {
-        delay(500); // Cho BLE stack giải phóng phiên kết nối cũ
-        _pServer->startAdvertising();
-        Serial.println("[BLE] Restarted Advertising. Waiting for reconnection...");
-        _oldDeviceConnected = _deviceConnected;
+        if (_syncState != SyncState::IDLE || _syncFile) {
+            abortActiveSync("Client disconnected");
+        }
+        if (now - _disconnectTimeMs >= 300) {
+            _pServer->startAdvertising();
+            _oldDeviceConnected = false;
+            if (Serial) {
+                Serial.printf("[BLE] Restarted Advertising as '%s'. Waiting for reconnection...\n", _deviceName);
+            }
+        }
+    } else if (_deviceConnected && !_oldDeviceConnected) {
+        _oldDeviceConnected = true;
     }
 
-    if (_deviceConnected && !_oldDeviceConnected) {
-        _oldDeviceConnected = _deviceConnected;
+    // 2. Xử lý các lệnh điều khiển từ Characteristic `control` an toàn trên loopTask
+    if (_cmdSetTime) {
+        _cmdSetTime      = false;
+        uint32_t utc     = _pendingEpochUtc;
+        int16_t  tzMin   = _pendingTzMinutes;
+        if (_timeSyncCallback) {
+            _timeSyncCallback(utc, tzMin);
+        }
+        _statusDirty = true;
     }
 
-    // 2. Xử lý đồng bộ lịch sử chạy nền nếu có lệnh từ ứng dụng
-    if (_pendingHistorySync) {
-        processHistorySync();
+    if (_cmdClearLog) {
+        _cmdClearLog = false;
+        abortActiveSync("CLEAR_LOG command");
+        if (_storageMgr) {
+            _storageMgr->clearAllData();
+        }
+        _statusDirty = true;
+    }
+
+    if (_cmdSyncAbort) {
+        _cmdSyncAbort = false;
+        abortActiveSync("SYNC_ABORT from App");
+    }
+
+    if (_cmdSyncStart) {
+        _cmdSyncStart = false;
+        abortActiveSync(nullptr);
+        if (_deviceConnected && _storageMgr) {
+            // Mục 4.2 BLE_PROTOCOL.md: Flush bộ đệm RAM 60s & đóng (seal) segment đang ghi trước khi gửi
+            _storageMgr->prepareForSync();
+            _statusDirty = true;
+            startNextSegmentOrFinish();
+        }
+    }
+
+    if (_cmdSyncAck) {
+        _cmdSyncAck    = false;
+        uint16_t ackId = _ackedSegmentId;
+        if (_syncState == SyncState::WAIT_ACK && ackId == _syncSegId && _storageMgr) {
+            _storageMgr->deleteSegment(_syncSegId);
+            _statusDirty = true;
+            if (Serial) {
+                Serial.printf("[BLE-SYNC] Received SYNC_ACK(%u) -> Deleted seg_%05u.csv.\n",
+                              static_cast<unsigned>(ackId), static_cast<unsigned>(ackId));
+            }
+            startNextSegmentOrFinish();
+        } else if (Serial) {
+            Serial.printf("[BLE-SYNC] Ignored unexpected SYNC_ACK(%u) (state=%u, activeSeg=%u)\n",
+                          static_cast<unsigned>(ackId),
+                          static_cast<unsigned>(_syncState),
+                          static_cast<unsigned>(_syncSegId));
+        }
+    }
+
+    // 3. Tiến trình máy trạng thái Batch Sync (Non-blocking: gói `live` 1Hz vẫn gửi song song bình thường!)
+    if (_syncState == SyncState::STREAMING) {
+        streamNextChunk();
+    } else if (_syncState == SyncState::WAIT_ACK) {
+        // Mục 4.2 BLE_PROTOCOL.md: Chờ ACK tối đa 10 giây, quá hạn dừng đồng bộ và giữ nguyên segment
+        if (now - _ackWaitStartMs >= BLE_SYNC_ACK_TIMEOUT_MS) {
+            abortActiveSync("SYNC_ACK timeout (10s)");
+        }
     }
 }

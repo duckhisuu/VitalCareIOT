@@ -35,6 +35,17 @@ public:
     TouchGesture detectGesture();
 
     /**
+     * @brief Kiểm tra nhanh chạm đánh thức màn hình ở chế độ ngủ tiết kiệm điện (Wake-on-Touch)
+     * Tiêu thụ băng thông I2C cực thấp và tự nuốt sự kiện nhấc ngón tay để chống nhảy trang nhầm
+     */
+    bool checkWakeTouch();
+
+    /**
+     * @brief Kiểm tra hiện tại ngón tay có đang đặt trên mặt kính không
+     */
+    bool isTouching() const { return _isTouchDown; }
+
+    /**
      * @brief Kiểm tra xem module có phần cứng cảm ứng khả dụng không
      */
     bool isAvailable() const { return _isAvailable; }
@@ -70,6 +81,7 @@ private:
 
     // Máy trạng thái nhận diện cử chỉ (Gesture State Machine)
     bool          _isTouchDown;
+    bool          _wakeTouchConsumed;
     int16_t       _startX, _startY;
     int16_t       _currentX, _currentY;
     unsigned long _startTime;

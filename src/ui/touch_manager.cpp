@@ -6,6 +6,7 @@ TouchManager::TouchManager()
       _touchAddr(0),
       _chipType(TouchChipType::NONE),
       _isTouchDown(false),
+      _wakeTouchConsumed(false),
       _startX(0),
       _startY(0),
       _currentX(0),
@@ -94,7 +95,7 @@ bool TouchManager::readFT6x36(bool* touched, int16_t* x, int16_t* y, TouchGestur
 
         // Chuyển đổi tọa độ từ tấm nền dọc 240x320 sang màn hình ngang 320x240
         *x = rawY;
-        *y = 239 - rawX;
+        *y = rawX;
     }
 
     // Nhận diện cử chỉ phần cứng của FT6336: 0x14=Move Right, 0x1C=Move Left, 0x10=Move Up, 0x18=Move Down
@@ -133,7 +134,7 @@ bool TouchManager::readCST816(bool* touched, int16_t* x, int16_t* y, TouchGestur
         int16_t rawX = ((x_msb & 0x0F) << 8) | x_lsb;
         int16_t rawY = ((y_msb & 0x0F) << 8) | y_lsb;
         *x = rawY;
-        *y = 239 - rawX;
+        *y = rawX;
     }
 
     // CST816: 0x01=Swipe Up, 0x02=Swipe Down, 0x03=Swipe Left, 0x04=Swipe Right, 0x05=Click/Tap
@@ -165,6 +166,42 @@ bool TouchManager::getTouchPoint(int16_t* x, int16_t* y) {
     return touched;
 }
 
+bool TouchManager::checkWakeTouch() {
+    if (!_isAvailable) return false;
+
+    unsigned long now = millis();
+    // Nếu chân ngắt INT báo LOW -> đọc ngay lập tức; ngược lại quét thưa 60ms/lần tiết kiệm năng lượng
+    bool intAsserted = (TOUCH_PIN_INT >= 0 && digitalRead(TOUCH_PIN_INT) == LOW);
+    if (!intAsserted && (now - _lastPollTime < 60)) {
+        return false;
+    }
+    _lastPollTime = now;
+
+    bool touched = false;
+    int16_t x = 0, y = 0;
+    TouchGesture hwGesture = TouchGesture::NONE;
+
+    if (_chipType == TouchChipType::FT6X36) {
+        if (!readFT6x36(&touched, &x, &y, &hwGesture)) return false;
+    } else if (_chipType == TouchChipType::CST816) {
+        if (!readCST816(&touched, &x, &y, &hwGesture)) return false;
+    } else {
+        return false;
+    }
+
+    if (touched) {
+        _isTouchDown = true;
+        _wakeTouchConsumed = true;
+        _startX = x;
+        _startY = y;
+        _currentX = x;
+        _currentY = y;
+        _startTime = now;
+        return true;
+    }
+    return false;
+}
+
 TouchGesture TouchManager::detectGesture() {
     if (!_isAvailable) return TouchGesture::NONE;
 
@@ -182,6 +219,15 @@ TouchGesture TouchManager::detectGesture() {
     } else if (_chipType == TouchChipType::CST816) {
         if (!readCST816(&touched, &x, &y, &hwGesture)) return TouchGesture::NONE;
     } else {
+        return TouchGesture::NONE;
+    }
+
+    // Nếu cú chạm này vừa dùng để đánh thức màn hình -> bỏ qua cử chỉ cho tới khi nhấc tay ra
+    if (_wakeTouchConsumed) {
+        if (!touched) {
+            _wakeTouchConsumed = false;
+            _isTouchDown = false;
+        }
         return TouchGesture::NONE;
     }
 
@@ -213,19 +259,9 @@ TouchGesture TouchManager::detectGesture() {
         int16_t absX = abs(deltaX);
         int16_t absY = abs(deltaY);
 
-        if (duration >= 30 && duration <= SWIPE_MAX_TIME_MS) {
-            // Vuốt ngang (Horizontal Swipe)
-            if (absX >= SWIPE_MIN_DISTANCE_PX && absX >= absY) {
-                if (deltaX < 0) {
-                    Serial.printf("[TOUCH] Swipe Left (dx=%d, dy=%d, dt=%lums)\n", deltaX, deltaY, duration);
-                    return TouchGesture::SWIPE_LEFT;
-                } else {
-                    Serial.printf("[TOUCH] Swipe Right (dx=%d, dy=%d, dt=%lums)\n", deltaX, deltaY, duration);
-                    return TouchGesture::SWIPE_RIGHT;
-                }
-            } 
-            // Vuốt dọc (Vertical Swipe) -> Hỗ trợ cuộn danh sách lịch sử đo lên / xuống
-            else if (absY >= SWIPE_MIN_DISTANCE_PX && absY > absX) {
+        if (duration >= 40 && duration <= SWIPE_MAX_TIME_MS) {
+            // Vuốt dọc (Vertical Swipe) -> Cuộn danh sách lịch sử đo lên / xuống (>= 30px, góc dọc rõ rệt)
+            if (absY >= 30 && absY > (int16_t)(absX * 1.25f)) {
                 if (deltaY < 0) {
                     Serial.printf("[TOUCH] Swipe Up (dy=%d, dt=%lums) -> Cuộn xuống\n", deltaY, duration);
                     return TouchGesture::SWIPE_UP;
@@ -234,8 +270,18 @@ TouchGesture TouchManager::detectGesture() {
                     return TouchGesture::SWIPE_DOWN;
                 }
             }
-            // Chạm nhẹ (Tap): độ dịch chuyển < 30px và thời gian < 600ms
-            else if (absX < 30 && absY < 30 && duration <= 600) {
+            // Vuốt ngang (Horizontal Swipe) -> Chuyển màn hình (Cần cử chỉ vuốt dứt khoát >= 40px)
+            else if (absX >= 40 && absX > (int16_t)(absY * 1.25f)) {
+                if (deltaX < 0) {
+                    Serial.printf("[TOUCH] Swipe Left (dx=%d, dy=%d, dt=%lums)\n", deltaX, deltaY, duration);
+                    return TouchGesture::SWIPE_LEFT;
+                } else {
+                    Serial.printf("[TOUCH] Swipe Right (dx=%d, dy=%d, dt=%lums)\n", deltaX, deltaY, duration);
+                    return TouchGesture::SWIPE_RIGHT;
+                }
+            } 
+            // Chạm nhẹ (Tap): độ dịch chuyển < 20px và thời gian < 500ms
+            else if (absX < 20 && absY < 20 && duration <= 500) {
                 Serial.printf("[TOUCH] Screen Tap at (%d, %d), dt=%lums\n", _startX, _startY, duration);
                 return TouchGesture::TAP;
             }
