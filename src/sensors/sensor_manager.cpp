@@ -386,7 +386,7 @@ void SensorManager::update() {
         if (candidateSpO2 >= 70 && candidateSpO2 <= 100) {
             // Bộ lọc EMA cân bằng: 40% cũ + 60% mới (phản hồi linh hoạt theo nhịp thở/thay đổi sinh lý)
             if (_lastValidSpO2 == 0) {
-                 O2 = candidateSpO2;
+                _lastValidSpO2 = candidateSpO2;
             } else {
                 _lastValidSpO2 = (int)(0.40f * _lastValidSpO2 + 0.60f * candidateSpO2 + 0.5f);
             }
