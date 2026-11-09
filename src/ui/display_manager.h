@@ -26,6 +26,7 @@ public:
 struct DisplayCache {
     ScreenMode currentMode             = ScreenMode::LIVE_DASHBOARD;
     uint8_t    lastSecond              = 255;
+    uint32_t   lastHeaderUnix          = 0;
     int        lastHR                  = -999;
     int        lastSpO2                = -999;
     int        lastTempTenths          = -999;
@@ -85,6 +86,9 @@ public:
                 const StorageStats& stats, const VitalPacket* historyRecords, 
                 size_t historyCount, size_t historyOffset = 0,
                 const VitalPacket* trendRecords = nullptr, size_t trendCount = 0);
+
+    // Cập nhật tức thì đồng hồ thanh tiêu đề đúng nhịp mỗi 1.00 giây (0ms trễ)
+    void tickClock(const DateTime& now);
 
     // Cập nhật sóng PPG thời gian thực
     void pushPPGSample(int rawValue);

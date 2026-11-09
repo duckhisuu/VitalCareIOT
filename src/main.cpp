@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <esp_sleep.h>
 #include <math.h>
+#include <time.h>
 #include "config.h"
 #include "types.h"
 #include "sensors/sensor_manager.h"
@@ -375,8 +376,15 @@ void setup() {
     //    Vẫn giữ nguyên APB Clock 80MHz giúp BLE, SPI 40MHz, I2C và USB hoạt động ổn định 100%
     setCpuFrequencyMhz(CPU_FREQ_MHZ);
 
+    // QUAN TRỌNG TRÊN ESP32-S3 USB-Serial-JTAG (HWCDC):
+    // 1. Mở rộng bộ đệm TX lên 1024 bytes trước khi gọi Serial.begin().
+    // 2. Đặt TxTimeout = 2ms (TUYỆT ĐỐI KHÔNG đặt = 0 vì HWCDC::write() trong Arduino Core 2.0.17
+    //    có lỗi tràn ngược số nguyên không dấu: `uint32_t tries = tx_timeout_ms; tries--;`
+    //    khiến 0 - 1 = 4294967295 -> đứng máy vĩnh viễn 49.7 ngày ngay khi nạp code xong!).
+    Serial.setTxBufferSize(1024);
     Serial.begin(115200);
-    delay(800);
+    Serial.setTxTimeoutMs(2);
+    delay(100);
 
     Serial.println("\n=======================================================");
     Serial.println("  VITALCARE NODE - IoMT Bedside & Wearable Monitor     ");
@@ -389,16 +397,20 @@ void setup() {
     }
     pinMode(BTN_BOOT_PIN, INPUT_PULLUP);
 
-    // 2. Khởi tạo màn hình TFT LovyanGFX (Thuần túy SPI, hoàn toàn không can thiệp I2C)
+    // 2. Khởi tạo màn hình TFT LovyanGFX & hiển thị ngay giao diện đầy đủ (không để khung trống lúc boot)
     if (displayManager.begin()) {
+        SensorData bootData{};
+        StorageStats bootStats{};
+        EWSResult bootEws = EWSEngine::evaluate(0, 0, 0.0f, false);
+        displayManager.update(DateTime(F(__DATE__), F(__TIME__)), bootData, bootEws, bootStats, nullptr, 0, 0, nullptr, 0);
         Serial.println("[INIT] DisplayManager: TFT 320x240 initialized via SPI.");
     } else {
         Serial.println("[ERR]  DisplayManager: Initialization failed!");
     }
 
     // 3. Khởi tạo cảm ứng FT6336 trước (thực hiện Reset phần cứng GPIO 18 trước khi quét bus)
-    Wire.setPins(I2C_SDA_PIN, I2C_SCL_PIN);
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ);
+    Wire.setTimeOut(20);
     touchManager.begin(&Wire);
 
     // 4. Khởi tạo các cảm biến y tế (MAX30205, SEN-15219, RTC DS3231, Smart Battery Fuel-Gauge)
@@ -442,39 +454,72 @@ void setup() {
 
 
 // =============================================================================
+// ĐỌC LỆNH SERIAL PHI CHẶN (100% NON-BLOCKING, KHÔNG BỊ TREO 1000ms DO Stream::_timeout)
+// =============================================================================
+static void pollSerialTimeCommandNonBlocking() {
+    static char   rxBuf[64];
+    static size_t rxLen = 0;
+
+    while (Serial && Serial.available() > 0) {
+        char c = static_cast<char>(Serial.read());
+        if (c == '\r' || c == '\n') {
+            if (rxLen > 0) {
+                rxBuf[rxLen] = '\0';
+                rxLen = 0;
+
+                String line(rxBuf);
+                line.trim();
+                if (line.startsWith("TIME ") || line.startsWith("time ")) {
+                    String arg = line.substring(5);
+                    arg.trim();
+                    int y, m, d, hh, mm, ss;
+                    if (sscanf(arg.c_str(), "%d-%d-%d %d:%d:%d", &y, &m, &d, &hh, &mm, &ss) == 6 ||
+                        sscanf(arg.c_str(), "%d/%d/%d %d:%d:%d", &d, &m, &y, &hh, &mm, &ss) == 6) {
+                        DateTime dt(y, m, d, hh, mm, ss);
+                        sensorManager.setTime(dt.unixtime());
+                        Serial.printf("[SERIAL-CMD] Set local date/time: %04d-%02d-%02d %02d:%02d:%02d\n", y, m, d, hh, mm, ss);
+                    } else if (sscanf(arg.c_str(), "%d:%d:%d", &hh, &mm, &ss) >= 2) {
+                        if (sscanf(arg.c_str(), "%d:%d:%d", &hh, &mm, &ss) < 3) ss = 0;
+                        DateTime cur = sensorManager.getCurrentTime();
+                        int curY = (cur.year() >= 2024 && cur.year() <= 2035) ? cur.year() : 2026;
+                        int curM = (cur.month() >= 1 && cur.month() <= 12) ? cur.month() : 10;
+                        int curD = (cur.day() >= 1 && cur.day() <= 31) ? cur.day() : 27;
+                        DateTime dt(curY, curM, curD, hh, mm, ss);
+                        sensorManager.setTime(dt.unixtime());
+                        Serial.printf("[SERIAL-CMD] Set local time: %02d:%02d:%02d on %04d-%02d-%02d\n", hh, mm, ss, curY, curM, curD);
+                    } else if (arg.length() >= 10 && arg[0] >= '0' && arg[0] <= '9') {
+                        uint32_t ut = strtoul(arg.c_str(), nullptr, 10);
+                        if (ut >= 1700000000UL && ut <= 2200000000UL) {
+                            sensorManager.setTimeUtc(ut, sensorManager.getTzMinutes());
+                            Serial.printf("[SERIAL-CMD] UTC Unix timestamp set: %u\n", ut);
+                        }
+                    }
+                    forceUiRefresh = true;
+                }
+            }
+        } else if (rxLen < sizeof(rxBuf) - 1) {
+            rxBuf[rxLen++] = c;
+        } else {
+            rxLen = 0; // Tràn bộ đệm rác -> xóa an toàn
+        }
+    }
+}
+
+// =============================================================================
 // VÒNG LẶP ĐIỀU PHỐI CHÍNH (MAIN DISPATCH LOOP - POWER OPTIMIZED)
 // =============================================================================
 void loop() {
-    // 0. Nhận lệnh đồng bộ thời gian từ Serial USB CDC (nếu có cắm cáp máy tính debug)
-    if (Serial && Serial.available()) {
-        String line = Serial.readStringUntil('\n');
-        line.trim();
-        if (line.startsWith("TIME ") || line.startsWith("time ")) {
-            String arg = line.substring(5);
-            arg.trim();
-            int y, m, d, hh, mm, ss;
-            if (sscanf(arg.c_str(), "%d-%d-%d %d:%d:%d", &y, &m, &d, &hh, &mm, &ss) == 6 ||
-                sscanf(arg.c_str(), "%d/%d/%d %d:%d:%d", &d, &m, &y, &hh, &mm, &ss) == 6) {
-                DateTime dt(y, m, d, hh, mm, ss);
-                sensorManager.setTime(dt.unixtime());
-                Serial.printf("[SERIAL-CMD] Set local date/time: %04d-%02d-%02d %02d:%02d:%02d\n", y, m, d, hh, mm, ss);
-            } else if (sscanf(arg.c_str(), "%d:%d:%d", &hh, &mm, &ss) >= 2) {
-                if (sscanf(arg.c_str(), "%d:%d:%d", &hh, &mm, &ss) < 3) ss = 0;
-                DateTime cur = sensorManager.getCurrentTime();
-                int curY = (cur.year() >= 2024 && cur.year() <= 2035) ? cur.year() : 2026;
-                int curM = (cur.month() >= 1 && cur.month() <= 12) ? cur.month() : 10;
-                int curD = (cur.day() >= 1 && cur.day() <= 31) ? cur.day() : 27;
-                DateTime dt(curY, curM, curD, hh, mm, ss);
-                sensorManager.setTime(dt.unixtime());
-                Serial.printf("[SERIAL-CMD] Set local time: %02d:%02d:%02d on %04d-%02d-%02d\n", hh, mm, ss, curY, curM, curD);
-            } else if (arg.length() >= 10 && arg[0] >= '0' && arg[0] <= '9') {
-                uint32_t ut = strtoul(arg.c_str(), nullptr, 10);
-                if (ut >= 1700000000UL && ut <= 2200000000UL) {
-                    sensorManager.setTimeUtc(ut, sensorManager.getTzMinutes());
-                    Serial.printf("[SERIAL-CMD] UTC Unix timestamp set: %u\n", ut);
-                }
-            }
-            forceUiRefresh = true;
+    // 0. Nhận lệnh đồng bộ thời gian từ Serial USB CDC hoàn toàn phi chặn (0ms)
+    pollSerialTimeCommandNonBlocking();
+
+    // 0b. Nhịp nhảy giây đồng hồ thời gian thực siêu mượt (<20ms jitter, đúng mỗi 1.00s):
+    //     Tách biệt hoàn toàn khỏi chu kỳ đọc cảm biến/BLE để đồng hồ luôn nhảy đều từng giây 49 -> 50 -> 51 -> 52
+    static time_t lastClockUtcSec = 0;
+    if (!displayManager.isScreenSleeping()) {
+        time_t curUtcSec = time(nullptr);
+        if (curUtcSec != lastClockUtcSec) {
+            lastClockUtcSec = curUtcSec;
+            displayManager.tickClock(sensorManager.getCurrentTime());
         }
     }
 

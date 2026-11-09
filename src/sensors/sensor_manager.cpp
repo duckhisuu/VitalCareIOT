@@ -1,4 +1,7 @@
 #include "sensor_manager.h"
+#include <Preferences.h>
+#include <driver/gpio.h>
+#include <esp32-hal-i2c.h>
 #include <sys/time.h>
 #include <time.h>
 
@@ -20,29 +23,37 @@ SensorManager::SensorManager()
       _tzMinutes(DEFAULT_TZ_MINUTES),
       _bioHubReady(false),
       _bioHubConnected(false),
+      _bioHubModeConfigured(false),
       _consecutiveI2CErrors(0),
       _lastReconnectAttemptTime(0),
       _max30205Addr(MAX30205_I2C_ADDR),
-      _max30205Ready(false) {}
+      _max30205Ready(false),
+      _max30205FailCount(0),
+      _lastTempProbeMs(0),
+      _lastTempReadMs(0),
+      _cachedRawTemp(-999.0f) {}
 
 void SensorManager::recoverI2CBus() {
-    // Chỉ can thiệp nếu đường bus thực sự bị kẹt kéo mức LOW (Stuck Bus condition)
-    pinMode(I2C_SDA_PIN, INPUT_PULLUP);
-    pinMode(I2C_SCL_PIN, INPUT_PULLUP);
-    delayMicroseconds(5);
-
-    if (digitalRead(I2C_SDA_PIN) == HIGH && digitalRead(I2C_SCL_PIN) == HIGH) {
-        // Bus đang ở trạng thái nhàn rỗi (Idle) bình thường, không reset Wire
+    // QUAN TRỌNG TRÊN ESP32-S3:
+    // TUYỆT ĐỐI KHÔNG gọi pinMode() lên chân SDA/SCL khi bus đang bình thường!
+    // Gọi pinMode() sẽ kích hoạt gpio_config() làm ngắt kết nối GPIO Matrix của ngoại vi I2C0,
+    // khiến toàn bộ giao tiếp I2C bị treo timeout nếu hàm return sớm.
+    // Sử dụng gpio_get_level() đọc trực tiếp thanh ghi GPIO.in mà không đụng tới cấu hình Matrix I2C0.
+    int sdaLevel = gpio_get_level(static_cast<gpio_num_t>(I2C_SDA_PIN));
+    int sclLevel = gpio_get_level(static_cast<gpio_num_t>(I2C_SCL_PIN));
+    if (sdaLevel == 1 && sclLevel == 1) {
+        // Bus đang ở trạng thái nhàn rỗi (Idle HIGH) hoàn toàn khỏe mạnh
         return;
     }
 
     Wire.end();
 
+    pinMode(I2C_SDA_PIN, INPUT_PULLUP);
     pinMode(I2C_SCL_PIN, OUTPUT);
     digitalWrite(I2C_SCL_PIN, HIGH);
     delayMicroseconds(10);
 
-    // Chuẩn phục hồi I2C Bus của NXP: Phát 9 xung Clock SCL để ép Slave nhả đường SDA bị kẹt
+    // Chuẩn phục hồi I2C Bus của NXP: Phát 9 xung Clock SCL để ép Slave nhả đường SDA bị kẹt LOW
     for (int i = 0; i < 9; i++) {
         if (digitalRead(I2C_SDA_PIN) == HIGH) {
             break; // SDA đã được Slave nhả về mức cao
@@ -65,7 +76,7 @@ void SensorManager::recoverI2CBus() {
     // Khởi tạo lại ngoại vi Wire phần cứng ESP32-S3
     Wire.setPins(I2C_SDA_PIN, I2C_SCL_PIN);
     Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ);
-    Wire.setTimeOut(30); // 30ms timeout ngắn, chống treo CPU
+    Wire.setTimeOut(20); // 20ms timeout ngắn, chống treo CPU
 }
 
 bool SensorManager::pingI2C(uint8_t addr) {
@@ -73,38 +84,108 @@ bool SensorManager::pingI2C(uint8_t addr) {
     return (Wire.endTransmission() == 0);
 }
 
-void SensorManager::reinitBioHub() {
-    Serial.println("\n[BIO-HUB] Reset & Re-initialization sequence started...");
-    recoverI2CBus();
-    delay(50);
+bool SensorManager::configureBioHubWrist(bool allowFastResume) {
+    _bioHub.begin(Wire);
 
-    if (!pingI2C(BIO_HUB_I2C_ADDR)) {
-        Serial.println("[BIO-HUB] SparkFun SEN-15219 not detected at 0x55 (check pin contact).");
-        _bioHubConnected = false;
-        return;
+    // 1. Nếu Bio Hub đã từng chốt _userSelectedMode = MODE_TWO trong RAM phiên này:
+    if (allowFastResume && _bioHubModeConfigured) {
+        // Nếu MAX30101 trên SEN-15219 vẫn đang bật (chỉ nhiễu I2C thoáng qua, chip chưa mất nguồn) -> nối lại tức thì (<5ms)!
+        if (_bioHub.readMAX30101State() == 1) {
+            _bioHubReady = true;
+            _bioHubConnected = true;
+            _consecutiveI2CErrors = 0;
+            return true;
+        }
+
+        // Trường hợp rút ra cắm lại nóng (chip mất nguồn nhưng _userSelectedMode đã = MODE_TWO):
+        // Cấu hình trực tiếp các thanh ghi không qua delay(1000) của configBpm() để không làm khựng đồng hồ màn hình!
+        _bioHub.maximFastAlgoControl(DISABLE);
+        _bioHub.max30101Control(DISABLE);
+        _bioHub.agcAlgoControl(DISABLE);
+        delay(15);
+
+        _bioHub.setAlgoRange(90);
+        _bioHub.setAlgoStepSize(30);
+        _bioHub.setAlgoSensitivity(40);
+        _bioHub.setAlgoSamples(10);
+
+        uint8_t st = _bioHub.setOutputMode(ALGO_DATA);
+        if (st == 0) st = _bioHub.setFifoThreshold(0x01);
+        if (st == 0) st = _bioHub.agcAlgoControl(ENABLE);
+        if (st == 0) st = _bioHub.max30101Control(ENABLE);
+        if (st == 0) st = _bioHub.maximFastAlgoControl(MODE_TWO);
+
+        if (st == 0) {
+            _bioHub.setAdcRange(4096);
+            _bioHub.setPulseWidth(411);
+            _bioHub.setSampleRate(100);
+            _bioHubReady = true;
+            _bioHubConnected = true;
+            _consecutiveI2CErrors = 0;
+            if (Serial) {
+                Serial.println("[OK] SEN-15219 Bio Hub fast-reconnected for WRIST (no loop freeze)!");
+            }
+            return true;
+        }
+        return false;
     }
 
-    _bioHub.begin(Wire);
-    delay(100);
+    // 2. Khởi tạo lần đầu khi mới cấp nguồn hoặc sau Warm-Reset (nạp code mới không ngắt nguồn 3.3V):
+    // Phải tắt thuật toán đang chạy từ phiên trước (do BIO_RESET_PIN = -1) trước khi nạp thông số AGC mới!
+    _bioHub.maximFastAlgoControl(DISABLE);
+    _bioHub.max30101Control(DISABLE);
+    _bioHub.agcAlgoControl(DISABLE);
+    delay(30);
 
     // Cấu hình AGC tối ưu riêng cho vị trí CỔ TAY (Wrist Profile):
     _bioHub.setAlgoRange(90);        // Target ADC 90%: Ép chip tăng dòng LED Red/IR cực đại để chiếu xuyên mô dày
-    _bioHub.setAlgoStepSize(30);     // Step size 30%: Thích ứng nhanh
+    _bioHub.setAlgoStepSize(30);     // Step size 30%: Hội tụ dòng LED nhanh hơn
     _bioHub.setAlgoSensitivity(40);  // Độ nhạy AGC 40%
     _bioHub.setAlgoSamples(10);      // 10 mẫu trung bình
 
-    int configStatus = _bioHub.configBpm(MODE_TWO); // MODE_TWO: SpO2 + Nhịp tim + rValue + extStatus
+    int configStatus = _bioHub.configBpm(MODE_TWO); // Gán _userSelectedMode = MODE_TWO bên trong thư viện SparkFun
+    if (configStatus != 0) {
+        // Thử lại 1 lần nếu MAX32664A vừa thoát chu kỳ DSP
+        delay(60);
+        _bioHub.maximFastAlgoControl(DISABLE);
+        _bioHub.max30101Control(DISABLE);
+        delay(30);
+        configStatus = _bioHub.configBpm(MODE_TWO);
+    }
+
     if (configStatus == 0) {
         _bioHub.setAdcRange(4096);  // Độ nhạy ADC cao (15.63pA/LSB) bắt được biên độ xung yếu ở mô dày
         _bioHub.setPulseWidth(411); // Tăng độ rộng xung lên 411us (18-bit ADC, tối đa độ nhạy mô cổ tay)
         _bioHub.setSampleRate(100); // Tần số lấy mẫu 100Hz tối ưu cho 411us
+        _bioHubModeConfigured = true;
         _bioHubReady = true;
         _bioHubConnected = true;
         _consecutiveI2CErrors = 0;
-        Serial.println("[OK] SEN-15219 Bio Hub successfully re-initialized for WRIST (MODE_TWO, AGC=90%, 411us 18-bit)!");
-    } else {
-        Serial.printf("[WARN] SEN-15219 configBpm failed with code: %d\n", configStatus);
+        if (Serial) {
+            Serial.println("[OK] SEN-15219 Bio Hub configured for WRIST (MODE_TWO, AGC=90%, 411us 18-bit - SpO2 & HR).");
+        }
+        return true;
     }
+
+    if (Serial) {
+        Serial.printf("[WARN] SEN-15219 configBpm returned code: %d\n", configStatus);
+    }
+    _bioHubReady = false;
+    _bioHubConnected = false;
+    return false;
+}
+
+void SensorManager::reinitBioHub() {
+    if (Serial) Serial.println("\n[BIO-HUB] Reset & Re-initialization sequence started...");
+    recoverI2CBus();
+
+    if (!pingI2C(BIO_HUB_I2C_ADDR)) {
+        if (Serial) Serial.println("[BIO-HUB] SparkFun SEN-15219 not detected at 0x55 (check pin contact).");
+        _bioHubConnected = false;
+        return;
+    }
+
+    configureBioHubWrist(false);
 }
 
 bool SensorManager::tryReconnectBioHub() {
@@ -114,38 +195,16 @@ bool SensorManager::tryReconnectBioHub() {
         return false;
     }
 
-    Serial.println("\n[I2C] SEN-15219 detected! Initializing Bio Hub (MODE_ONE)...");
-
-    _bioHub.begin(Wire);
-    delay(50);
-
-    _bioHub.setAlgoRange(90);
-    _bioHub.setAlgoStepSize(30);
-    _bioHub.setAlgoSensitivity(40);
-    _bioHub.setAlgoSamples(10);
-
-    int configStatus = _bioHub.configBpm(MODE_TWO);
-    if (configStatus == 0) {
-        _bioHub.setAdcRange(4096);
-        _bioHub.setPulseWidth(411);
-        _bioHub.setSampleRate(100);
-        _bioHubReady = true;
-        _bioHubConnected = true;
-        _consecutiveI2CErrors = 0;
-        Serial.println("[OK] SEN-15219 Bio Hub reconnected for WRIST (MODE_TWO, AGC=90%, 411us 18-bit)!");
-        return true;
-    } else {
-        Serial.printf("[WARN] SEN-15219 re-init configBpm error: %d\n", configStatus);
-        return false;
-    }
+    return configureBioHubWrist(true);
 }
 
 bool SensorManager::begin() {
-    // 1. Khởi tạo Bus I2C với cấu hình chân phần cứng chuẩn
-    Wire.setPins(I2C_SDA_PIN, I2C_SCL_PIN);
-    Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ);
-    Wire.setTimeOut(30); // 30ms timeout chống treo bus I2C
-    delay(200);
+    // 1. Khởi tạo Bus I2C với cấu hình chân phần cứng chuẩn (tránh gọi lặp setPins gây log_e nếu đã init ở setup)
+    if (!i2cIsInit(0)) {
+        Wire.begin(I2C_SDA_PIN, I2C_SCL_PIN, I2C_FREQUENCY_HZ);
+    }
+    Wire.setTimeOut(20); // 20ms timeout chống treo bus I2C
+    delay(100);
 
     // 2. Chạy quét chẩn đoán toàn bộ bus I2C
     Serial.println("\n--- [I2C BUS DIAGNOSTIC SCAN] ---");
@@ -169,12 +228,30 @@ bool SensorManager::begin() {
     }
 
     // 3. Khởi tạo đồng hồ thời gian thực RTC (lưu chuẩn UTC theo BLE_PROTOCOL.md)
+    Preferences prefs;
+    bool nvsOk = prefs.begin("vital_rtc", false);
+    uint8_t utcSchema = 0;
+    if (nvsOk) {
+        int16_t savedTz = prefs.getShort("tz_min", DEFAULT_TZ_MINUTES);
+        if (savedTz >= -720 && savedTz <= 840) {
+            _tzMinutes = savedTz;
+        }
+        utcSchema = prefs.getUChar("utc_v1", 0);
+    }
+
     DateTime compileLocal(F(__DATE__), F(__TIME__));
-    uint32_t compileUtc = compileLocal.unixtime() - static_cast<int32_t>(_tzMinutes) * 60;
-    struct timeval tvInit = { static_cast<time_t>(compileUtc), 0 };
-    settimeofday(&tvInit, nullptr); // Đồng hồ tạm để hiển thị đẹp khi chưa kết nối App (_timeSynced vẫn = false)
+    uint32_t compileUtc = compileLocal.unixtime() - static_cast<int32_t>(DEFAULT_TZ_MINUTES) * 60;
+    time_t curSysUtc = time(nullptr);
+    // Chỉ nạp compileUtc khi đồng hồ hệ thống chưa có giờ (khởi động nguội hoàn toàn)
+    if (curSysUtc < 1700000000L) {
+        struct timeval tvInit = { static_cast<time_t>(compileUtc), 0 };
+        settimeofday(&tvInit, nullptr); // Đồng hồ tạm chuẩn UTC khi chưa có RTC/App (_timeSynced vẫn = false)
+    } else {
+        _timeSynced = true; // Giữ nguyên giờ chuẩn đã đồng bộ từ trước (sống sót qua Reset mềm / Deep Sleep)
+    }
 
     _rtcReady = _rtc.begin(&Wire);
+    Wire.setTimeOut(20); // Đảm bảo giữ nguyên timeout ngắn 20ms sau _rtc.begin(&Wire)
     if (!_rtcReady) {
         Serial.println("[TIME] Hardware RTC DS3231 not detected on I2C bus.");
         Serial.println("[TIME] RTC_VALID = 0 -> App Flutter sẽ tự động gửi SET_TIME (UTC + tzMinutes) ngay khi kết nối.");
@@ -182,15 +259,46 @@ bool SensorManager::begin() {
         Serial.println("[OK] DS3231 RTC initialized.");
         DateTime nowRtc = _rtc.now(); // DS3231 lưu UTC theo chuẩn BLE_PROTOCOL.md
         if (nowRtc.year() >= 2025 && nowRtc.year() <= 2035) {
-            struct timeval tvRtc = { static_cast<time_t>(nowRtc.unixtime()), 0 };
+            uint32_t rtcSec = nowRtc.unixtime();
+
+            // Tự động chuyển đổi 1 lần duy nhất nếu chip DS3231 đang lưu giờ địa phương Việt Nam (UTC+7)
+            // từ bản firmware cũ (tránh bị cộng lặp +7h thành 23:44 khi thực tế là 16:44)
+            if (utcSchema != 1) {
+                if (rtcSec > compileUtc + 3 * 3600UL && rtcSec < compileUtc + 12 * 3600UL) {
+                    rtcSec -= TIMEZONE_OFFSET_SEC;
+                    _rtc.adjust(DateTime(rtcSec));
+                    nowRtc = DateTime(rtcSec);
+                    Serial.println("[RTC] Auto-migrated DS3231 from legacy Vietnam Local Time (UTC+7) -> pure UTC!");
+                }
+                if (nvsOk) {
+                    prefs.putUChar("utc_v1", 1);
+                    prefs.putShort("tz_min", _tzMinutes);
+                }
+            }
+
+            struct timeval tvRtc = { static_cast<time_t>(rtcSec), 0 };
             settimeofday(&tvRtc, nullptr);
             _timeSynced = true;
-            Serial.printf("[RTC] Hardware RTC UTC Valid: %04d-%02d-%02d %02d:%02d:%02d UTC -> RTC_VALID = 1.\n",
+            DateTime localNow = getCurrentTime();
+            Serial.printf("[RTC] DS3231 UTC Valid: %04d-%02d-%02d %02d:%02d:%02dZ -> Local: %02d:%02d:%02d (TZ=%+d min)\n",
                           nowRtc.year(), nowRtc.month(), nowRtc.day(),
-                          nowRtc.hour(), nowRtc.minute(), nowRtc.second());
+                          nowRtc.hour(), nowRtc.minute(), nowRtc.second(),
+                          localNow.hour(), localNow.minute(), localNow.second(),
+                          static_cast<int>(_tzMinutes));
         } else {
-            Serial.println("[RTC] Date uninitialized -> Waiting for BLE SET_TIME.");
+            // Nếu DS3231 mới gắn chưa có pin hoặc chưa có giờ mà hệ thống đã có giờ hợp lệ -> tự ghi vào DS3231
+            time_t validUtc = time(nullptr);
+            if (validUtc >= 1700000000L && validUtc <= 2200000000L) {
+                _rtc.adjust(DateTime(static_cast<uint32_t>(validUtc)));
+                _timeSynced = true;
+                Serial.printf("[RTC] Seeded DS3231 with current system UTC: %u\n", (unsigned)validUtc);
+            } else {
+                Serial.println("[RTC] Date uninitialized -> Waiting for BLE SET_TIME.");
+            }
         }
+    }
+    if (nvsOk) {
+        prefs.end();
     }
 
     // 4. Cấu hình & kiểm tra chẩn đoán cảm biến thân nhiệt MAX30205
@@ -224,34 +332,14 @@ bool SensorManager::begin() {
 
     // 5. Khởi tạo Bio Sensor Hub SEN-15219 (MAX32664A + MAX30101)
     if (pingI2C(BIO_HUB_I2C_ADDR)) {
-        _bioHub.begin(Wire);
-        delay(100);
-
-        // Cấu hình thuật toán AGC tối ưu riêng cho vị trí CỔ TAY (Wrist Profile):
-        _bioHub.setAlgoRange(90);        // Target ADC 90%: Ép chip tăng dòng LED Red/IR cực đại để chiếu xuyên mô dày
-        _bioHub.setAlgoStepSize(30);     // Step size 30%: Hội tụ dòng LED nhanh hơn
-        _bioHub.setAlgoSensitivity(40);  // Độ nhạy AGC 40%
-        _bioHub.setAlgoSamples(10);      // 10 mẫu trung bình
-
-        int configStatus = _bioHub.configBpm(MODE_TWO);
-        if (configStatus == 0) {
-            _bioHub.setAdcRange(4096);
-            _bioHub.setPulseWidth(411);
-            _bioHub.setSampleRate(100);
-            _bioHubReady = true;
-            _bioHubConnected = true;
-            _consecutiveI2CErrors = 0;
-            Serial.println("[OK] SEN-15219 Bio Hub configured for WRIST (MODE_TWO, AGC=90%, 411us 18-bit - SpO2 & HR).");
-        } else {
-            Serial.printf("[WARN] SEN-15219 configBpm returned code: %d\n", configStatus);
-            _bioHubReady = false;
-            _bioHubConnected = false;
-        }
+        delay(80);
+        configureBioHubWrist(false);
     } else {
         Serial.println("[WARN] SEN-15219 not detected at 0x55 (loose pin friction). Background auto-reconnect armed.");
         _bioHubReady = false;
         _bioHubConnected = false;
     }
+    _lastReconnectAttemptTime = millis();
 
     // 6. Khởi tạo bộ đo điện áp pin và quản lý nguồn qua ADC ESP32-S3
     if (_batteryManager.begin()) {
@@ -269,16 +357,16 @@ void SensorManager::update() {
     // Luôn cập nhật trạng thái nguồn và pin LiPo độc lập với bus I2C
     _batteryManager.update();
 
-    // 1. Xử lý tự động kết nối lại khi tiếp xúc phần cứng được phục hồi
+    // 1. Xử lý tự động kết nối lại nền (không chặn vòng lặp chính) khi tiếp xúc phần cứng phục hồi
     if (!_bioHubConnected) {
-        if (now - _lastReconnectAttemptTime >= 2000) {
+        if (now - _lastReconnectAttemptTime >= 5000) {
             _lastReconnectAttemptTime = now;
             tryReconnectBioHub();
         }
         return; // Không gọi readBpm() khi mất kết nối để tránh spam I2C Error -1
     }
 
-    // 2. Giới hạn tần số đọc Bio Hub đúng chuẩn 250ms (~4Hz theo khuyến nghị Maxim)
+    // 2. Giới hạn tần số đọc Bio Hub đúng chuẩn 200ms (~5Hz)
     if (now - _lastBioHubPollTime < BIO_POLL_INTERVAL_MS) return;
     _lastBioHubPollTime = now;
 
@@ -287,20 +375,30 @@ void SensorManager::update() {
     _body = _bioHub.readBpm();
 
     // Kiểm tra mất giao tiếp I2C kéo dài:
-    // Khi chip bị mất kết nối thực sự, tất cả các trường sẽ bằng 0
+    // Khi không đeo tay, (0,0,0,0) là trạng thái nhàn rỗi hoàn toàn bình thường.
+    // Chỉ kiểm tra sau 25 chu kỳ (~5 giây) và phải thất bại liên tiếp 3 lần ping (tránh NACK thoáng qua khi Cortex-M4 bận tính DSP)
     bool isSilent = (_body.heartRate == 0 && _body.oxygen == 0 && _body.confidence == 0 && _body.status == 0);
     if (isSilent) {
         _consecutiveI2CErrors++;
-        // Chỉ thử ping chẩn đoán nếu im lặng liên tục 16 lần (~4 giây)
-        if (_consecutiveI2CErrors >= 16) {
-            if (!pingI2C(BIO_HUB_I2C_ADDR)) {
+        if (_consecutiveI2CErrors >= 25) {
+            bool alive = false;
+            for (uint8_t retry = 0; retry < 3; retry++) {
+                if (pingI2C(BIO_HUB_I2C_ADDR)) {
+                    alive = true;
+                    break;
+                }
+                delayMicroseconds(1500);
+            }
+            if (!alive) {
                 _bioHubConnected = false;
                 _lastReconnectAttemptTime = now;
-                Serial.println("\n[WARN] SEN-15219 lost contact on I2C bus. Re-arming reconnect...");
+                if (Serial) {
+                    Serial.println("\n[WARN] SEN-15219 lost contact on I2C bus. Re-arming background reconnect...");
+                }
                 recoverI2CBus();
                 return;
             } else {
-                _consecutiveI2CErrors = 0; // Bus I2C vẫn phản hồi tốt, chỉ là chưa có tín hiệu mạch đập
+                _consecutiveI2CErrors = 0; // Bus I2C vẫn phản hồi tốt, chỉ là chưa có tay tiếp xúc
             }
         }
     } else {
@@ -396,16 +494,49 @@ void SensorManager::update() {
 }
 
 float SensorManager::readRawMAX30205() {
+    uint32_t now = millis();
+
+    // 1. Nếu MAX30205 không gắn hoặc mất kết nối -> tuyệt đối không gọi requestFrom liên tục gây I2C timeout + log_e!
+    // Chỉ dò nhẹ 10 giây/lần hỗ trợ cắm nóng (hot-plug) dưới 1ms.
+    if (!_max30205Ready) {
+        if (now - _lastTempProbeMs < 10000UL) {
+            return -999.0f;
+        }
+        _lastTempProbeMs = now;
+        for (uint8_t a = 0x48; a <= 0x4F; a++) {
+            if (pingI2C(a)) {
+                _max30205Addr = a;
+                _max30205Ready = true;
+                _max30205FailCount = 0;
+                Wire.beginTransmission(_max30205Addr);
+                Wire.write(0x01);
+                Wire.write(0x00);
+                Wire.endTransmission(true);
+                break;
+            }
+        }
+        if (!_max30205Ready) {
+            return -999.0f;
+        }
+    }
+
+    // 2. Đệm giá trị nhiệt độ 500ms (2Hz) để giảm tải bus I2C và tránh xung đột với cảm ứng/quang học
+    if (_cachedRawTemp > -900.0f && (now - _lastTempReadMs < 500UL)) {
+        return _cachedRawTemp;
+    }
+    _lastTempReadMs = now;
+
+    // 3. Giao dịch STOP + START chuẩn (không dùng endTransmission(false) để tránh lỗi nonStop trên ESP32 Wire)
     uint8_t addr = _max30205Addr ? _max30205Addr : MAX30205_I2C_ADDR;
     Wire.beginTransmission(addr);
     Wire.write(MAX30205_TEMP_REG);
-    uint8_t err = Wire.endTransmission(false);
-    if (err != 0) {
-        Wire.beginTransmission(addr);
-        Wire.write(MAX30205_TEMP_REG);
-        if (Wire.endTransmission(true) != 0) {
-            return -999.0f; // Lỗi truyền thông I2C
+    if (Wire.endTransmission(true) != 0) {
+        if (++_max30205FailCount >= 3) {
+            _max30205Ready = false;
+            _cachedRawTemp = -999.0f;
+            _lastTempProbeMs = now;
         }
+        return _cachedRawTemp;
     }
 
     if (Wire.requestFrom(static_cast<uint8_t>(addr), static_cast<uint8_t>(2)) == 2) {
@@ -414,11 +545,18 @@ float SensorManager::readRawMAX30205() {
         int16_t raw = static_cast<int16_t>((msb << 8) | lsb);
         float temp = static_cast<float>(raw) * 0.00390625f; // Độ phân giải 0.00390625°C/LSB
         if (temp > 0.0f && temp < 65.0f) {
+            _max30205FailCount = 0;
+            _cachedRawTemp = temp;
             return temp;
         }
     }
 
-    return -999.0f;
+    if (++_max30205FailCount >= 3) {
+        _max30205Ready = false;
+        _cachedRawTemp = -999.0f;
+        _lastTempProbeMs = now;
+    }
+    return _cachedRawTemp;
 }
 
 float SensorManager::applyTempEMA(float rawTemp) {
@@ -473,6 +611,14 @@ void SensorManager::setTimeUtc(uint32_t epochUtc, int16_t tzMinutes) {
     // 2. Nếu có chip RTC phần cứng (DS3231), lưu chuẩn UTC theo BLE_PROTOCOL.md mục 3.3
     if (_rtcReady) {
         _rtc.adjust(DateTime(epochUtc));
+    }
+
+    // 3. Lưu cờ định dạng UTC & múi giờ vào NVS để giữ nguyên sau khi tắt nguồn / Deep Sleep
+    Preferences prefs;
+    if (prefs.begin("vital_rtc", false)) {
+        prefs.putUChar("utc_v1", 1);
+        prefs.putShort("tz_min", _tzMinutes);
+        prefs.end();
     }
 
     DateTime localDt = getCurrentTime();

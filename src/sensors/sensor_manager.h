@@ -112,12 +112,18 @@ private:
     int16_t  _tzMinutes;
     bool     _bioHubReady;
     bool     _bioHubConnected;
+    bool     _bioHubModeConfigured;
     uint8_t  _consecutiveI2CErrors;
     uint32_t _lastReconnectAttemptTime;
     uint8_t  _max30205Addr;
     bool     _max30205Ready;
+    uint8_t  _max30205FailCount;
+    uint32_t _lastTempProbeMs;
+    uint32_t _lastTempReadMs;
+    float    _cachedRawTemp;
 
     bool pingI2C(uint8_t addr);
     void recoverI2CBus();
+    bool configureBioHubWrist(bool allowFastResume);
     bool tryReconnectBioHub();
 };

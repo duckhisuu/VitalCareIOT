@@ -687,13 +687,17 @@ void DisplayManager::drawStaticCriticalAlert(int ewsScore) {
 // CẬP NHẬT ĐỘNG CÁC MÀN HÌNH (ZERO-FLICKER RENDERING & ZERO-BLUR NUMBERS)
 // =============================================================================
 void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& data, const EWSResult& ews) {
+    uint32_t curUnix = now.unixtime();
     // 1. Cập nhật header vi sai (không chớp)
     if (!_cache.isLayoutReady) {
         drawStaticLiveDashboard();
         drawUniversalHeader(now, "", data.battery, true);
-        _cache.isLayoutReady = true;
+        _cache.lastBatPercent   = data.battery.percentage;
+        _cache.lastBatCharging  = data.battery.isCharging;
+        _cache.lastBleConnected = _bleConnected;
+        _cache.isLayoutReady    = true;
     } else {
-        if (now.second() != _cache.lastSecond) {
+        if (curUnix != _cache.lastHeaderUnix) {
             updateHeaderTime(now, true);
         }
         if (data.battery.percentage != _cache.lastBatPercent || data.battery.isCharging != _cache.lastBatCharging) {
@@ -706,7 +710,8 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
             _cache.lastBleConnected = _bleConnected;
         }
     }
-    _cache.lastSecond = now.second();
+    _cache.lastSecond     = now.second();
+    _cache.lastHeaderUnix = curUnix;
 
     // 2. Cập nhật Card 1: Nhịp tim sắc nét
     if (data.heartRate != _cache.lastHR || !_cache.isLayoutReady) {
@@ -831,12 +836,16 @@ void DisplayManager::pushPPGSample(int rawValue) {
 }
 
 void DisplayManager::updatePPGChartScreen(const DateTime& now, const SensorData& data) {
+    uint32_t curUnix = now.unixtime();
     if (!_cache.isLayoutReady) {
         drawStaticPPGChart();
         drawUniversalHeader(now, "SÓNG MẠCH PPG", data.battery, false);
-        _cache.isLayoutReady = true;
+        _cache.lastBatPercent   = data.battery.percentage;
+        _cache.lastBatCharging  = data.battery.isCharging;
+        _cache.lastBleConnected = _bleConnected;
+        _cache.isLayoutReady    = true;
     } else {
-        if (now.second() != _cache.lastSecond) updateHeaderTime(now, false);
+        if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
         if (data.battery.percentage != _cache.lastBatPercent || data.battery.isCharging != _cache.lastBatCharging) {
             updateHeaderBattery(data.battery, false);
             _cache.lastBatPercent = data.battery.percentage;
@@ -847,7 +856,8 @@ void DisplayManager::updatePPGChartScreen(const DateTime& now, const SensorData&
             _cache.lastBleConnected = _bleConnected;
         }
     }
-    _cache.lastSecond = now.second();
+    _cache.lastSecond     = now.second();
+    _cache.lastHeaderUnix = curUnix;
 
     const int16_t chartW = 292;
     const int16_t chartH = 88;
@@ -980,13 +990,17 @@ void DisplayManager::updatePPGChartScreen(const DateTime& now, const SensorData&
 
 void DisplayManager::updateTrendChartScreen(const DateTime& now, const SensorData& data,
                                             const VitalPacket* trendRecords, size_t trendCount) {
+    uint32_t curUnix = now.unixtime();
     bool initialDraw = !_cache.isLayoutReady;
     if (initialDraw) {
         drawStaticTrendChart();
         drawUniversalHeader(now, "XU HƯỚNG", data.battery, false);
-        _cache.isLayoutReady = true;
+        _cache.lastBatPercent   = data.battery.percentage;
+        _cache.lastBatCharging  = data.battery.isCharging;
+        _cache.lastBleConnected = _bleConnected;
+        _cache.isLayoutReady    = true;
     } else {
-        if (now.second() != _cache.lastSecond) updateHeaderTime(now, false);
+        if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
         if (data.battery.percentage != _cache.lastBatPercent || data.battery.isCharging != _cache.lastBatCharging) {
             updateHeaderBattery(data.battery, false);
             _cache.lastBatPercent = data.battery.percentage;
@@ -997,7 +1011,8 @@ void DisplayManager::updateTrendChartScreen(const DateTime& now, const SensorDat
             _cache.lastBleConnected = _bleConnected;
         }
     }
-    _cache.lastSecond = now.second();
+    _cache.lastSecond     = now.second();
+    _cache.lastHeaderUnix = curUnix;
 
     uint32_t timeHash = (trendCount > 0 && trendRecords != nullptr) ? trendRecords[0].timestamp : 0;
     bool needsDataRedraw = (initialDraw || timeHash != _cache.lastHistoryTimeHash);
@@ -1132,13 +1147,17 @@ void DisplayManager::updateTrendChartScreen(const DateTime& now, const SensorDat
 void DisplayManager::updateHistoryLogScreen(const DateTime& now, const SensorData& data,
                                             const StorageStats& stats, const VitalPacket* records,
                                             size_t count, size_t offset) {
+    uint32_t curUnix = now.unixtime();
     bool initialDraw = !_cache.isLayoutReady;
     if (initialDraw) {
         drawStaticHistoryLog();
         drawUniversalHeader(now, "LỊCH SỬ ĐO", data.battery, false);
-        _cache.isLayoutReady = true;
+        _cache.lastBatPercent   = data.battery.percentage;
+        _cache.lastBatCharging  = data.battery.isCharging;
+        _cache.lastBleConnected = _bleConnected;
+        _cache.isLayoutReady    = true;
     } else {
-        if (now.second() != _cache.lastSecond) updateHeaderTime(now, false);
+        if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
         if (data.battery.percentage != _cache.lastBatPercent || data.battery.isCharging != _cache.lastBatCharging) {
             updateHeaderBattery(data.battery, false);
             _cache.lastBatPercent = data.battery.percentage;
@@ -1149,7 +1168,8 @@ void DisplayManager::updateHistoryLogScreen(const DateTime& now, const SensorDat
             _cache.lastBleConnected = _bleConnected;
         }
     }
-    _cache.lastSecond = now.second();
+    _cache.lastSecond     = now.second();
+    _cache.lastHeaderUnix = curUnix;
 
     uint32_t timeHash = (count > 0 && records != nullptr) ? records[0].timestamp : 0;
     bool needsDataRedraw = (initialDraw || offset != _cache.lastHistoryOffset || 
@@ -1250,13 +1270,17 @@ void DisplayManager::updateHistoryLogScreen(const DateTime& now, const SensorDat
 }
 
 void DisplayManager::updateSystemOfflineScreen(const DateTime& now, const SensorData& data, const StorageStats& stats) {
+    uint32_t curUnix = now.unixtime();
     bool initialDraw = !_cache.isLayoutReady;
     if (initialDraw) {
         drawStaticSystemOffline();
         drawUniversalHeader(now, "HỆ THỐNG", data.battery, false);
-        _cache.isLayoutReady = true;
+        _cache.lastBatPercent   = data.battery.percentage;
+        _cache.lastBatCharging  = data.battery.isCharging;
+        _cache.lastBleConnected = _bleConnected;
+        _cache.isLayoutReady    = true;
     } else {
-        if (now.second() != _cache.lastSecond) updateHeaderTime(now, false);
+        if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
         if (data.battery.percentage != _cache.lastBatPercent || data.battery.isCharging != _cache.lastBatCharging) {
             updateHeaderBattery(data.battery, false);
             _cache.lastBatPercent = data.battery.percentage;
@@ -1267,7 +1291,8 @@ void DisplayManager::updateSystemOfflineScreen(const DateTime& now, const Sensor
             _cache.lastBleConnected = _bleConnected;
         }
     }
-    _cache.lastSecond = now.second();
+    _cache.lastSecond     = now.second();
+    _cache.lastHeaderUnix = curUnix;
 
     // Card 1: DUNG LƯỢNG PIN (Cập nhật khi đổi hoặc lần đầu vẽ)
     int curBatTenths = static_cast<int>(data.battery.voltage * 20.0f); // Độ phân giải 0.05V
@@ -1460,6 +1485,18 @@ void DisplayManager::update(const DateTime& now, const SensorData& data, const E
     }
 }
 
+void DisplayManager::tickClock(const DateTime& now) {
+    if (_screenSleeping || !_cache.isLayoutReady || _screenMode == ScreenMode::CRITICAL_ALERT) {
+        return;
+    }
+    uint32_t curUnix = now.unixtime();
+    if (curUnix != _cache.lastHeaderUnix) {
+        updateHeaderTime(now, _screenMode == ScreenMode::LIVE_DASHBOARD);
+        _cache.lastSecond     = now.second();
+        _cache.lastHeaderUnix = curUnix;
+    }
+}
+
 void DisplayManager::dimScreen() {
     if (!_screenSleeping && !_screenDimmed) {
         _screenDimmed = true;
@@ -1484,6 +1521,7 @@ void DisplayManager::wakeUp() {
         _tft.setBrightness(LCD_DEFAULT_BRIGHTNESS);
         // Ép làm mới lại các giá trị động ở chu kỳ kế tiếp mà không cần vẽ lại toàn bộ khung tĩnh
         _cache.lastSecond          = 255;
+        _cache.lastHeaderUnix      = 0;
         _cache.lastHR              = -999;
         _cache.lastSpO2            = -999;
         _cache.lastTempTenths      = -999;
