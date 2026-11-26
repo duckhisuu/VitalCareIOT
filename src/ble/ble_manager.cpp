@@ -37,11 +37,16 @@ BleManager::BleManager()
       _timeSyncCallback(nullptr) {}
 
 bool BleManager::begin(const char* devicePrefix) {
-    // 1. Tạo tên quảng bá động `VitalCare-XXXX` từ 4 ký tự hex cuối của địa chỉ MAC Bluetooth (Mục 1 BLE_PROTOCOL.md)
-    uint8_t mac[6] = {0};
-    esp_read_mac(mac, ESP_MAC_BT);
-    const char* prefix = (devicePrefix && devicePrefix[0] != '\0') ? devicePrefix : BLE_DEVICE_PREFIX;
-    snprintf(_deviceName, sizeof(_deviceName), "%s-%02X%02X", prefix, mac[4], mac[5]);
+    // 1. Giữ tên cố định `VC-DEMO-BN01` nếu được cấu hình, ngược lại dùng `VitalCare-XXXX` theo MAC
+    if (BLE_FIXED_DEVICE_NAME != nullptr && BLE_FIXED_DEVICE_NAME[0] != '\0' &&
+        (devicePrefix == nullptr || strcmp(devicePrefix, BLE_DEVICE_PREFIX) == 0)) {
+        snprintf(_deviceName, sizeof(_deviceName), "%s", BLE_FIXED_DEVICE_NAME);
+    } else {
+        uint8_t mac[6] = {0};
+        esp_read_mac(mac, ESP_MAC_BT);
+        const char* prefix = (devicePrefix && devicePrefix[0] != '\0') ? devicePrefix : BLE_DEVICE_PREFIX;
+        snprintf(_deviceName, sizeof(_deviceName), "%s-%02X%02X", prefix, mac[4], mac[5]);
+    }
 
     if (Serial) {
         Serial.printf("[BLE] Initializing BLE Protocol v%u as '%s' (MTU=%u, TX=0dBm)\n",
@@ -53,7 +58,6 @@ bool BleManager::begin(const char* devicePrefix) {
     BLEDevice::setMTU(BLE_TARGET_MTU);
     BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_DEFAULT);
     BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_ADV);
-    BLEDevice::setPower(ESP_PWR_LVL_N0, ESP_BLE_PWR_TYPE_CONN_HDL0);
 
     // 3. Tạo GATT Server & Service (numHandles = 24 để chứa đủ 4 Characteristics + 3 BLE2902 Descriptors)
     _pServer = BLEDevice::createServer();

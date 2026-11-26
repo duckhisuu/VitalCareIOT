@@ -59,6 +59,8 @@ public:
     uint32_t getEpochUtc() const;
     uint32_t getRecordTimestamp() const;
     uint8_t  getFingerStatus(const SensorData& d) const;
+    const bioData& getLastBioData() const { return _body; }
+    uint8_t        getLastFifoCount() const { return _lastFifoCount; }
 
     /**
      * @brief Lấy thông tin pin LiPo và trạng thái sạc
@@ -105,6 +107,13 @@ private:
     uint32_t _lastValidSpO2Time;
     uint32_t _lastBioHubPollTime;
     uint8_t  _noContactCount;
+    uint8_t  _lastFifoCount;
+    uint32_t _contactStartMs;
+    int      _spo2MedianBuf[3];
+    uint8_t  _spo2MedianCount;
+    uint8_t  _spo2MedianIdx;
+    uint8_t  _lowSpo2Streak;
+    bool     _tempContactActive;
 
     // Trạng thái kết nối phần cứng & tự phục hồi bus I2C (Hot-plug & Bus Guard)
     bool     _rtcReady;

@@ -562,7 +562,9 @@ void loop() {
         }
 
         // Đánh giá cảnh báo sớm lâm sàng (Early Warning Score Engine)
-        EWSResult ews = EWSEngine::evaluate(vitalData.heartRate, vitalData.spO2, vitalData.coreTemp, vitalData.fingerDetected);
+        EWSResult ews = EWSEngine::evaluate(vitalData.heartRate, vitalData.spO2,
+                                            vitalData.tempValid ? vitalData.coreTemp : 0.0f,
+                                            vitalData.fingerDetected);
 
         // Nếu phát hiện nguy kịch EWS >= 3 khi màn hình đang ngủ -> Tự động đánh thức màn hình khẩn cấp!
         if (ews.level == AlertLevel::CRITICAL && !displayManager.isCriticalSilenced() && displayManager.isScreenSleeping()) {
@@ -685,15 +687,21 @@ void loop() {
                                    (displayManager.isScreenDimmed()  ? "DIM"   : "ON");
             const char* bleState = !bleConn               ? "--"   :
                                    bleManager.isSyncing() ? "SYNC" : "LIVE";
-            Serial.printf("[%02d:%02d:%02d] HR:%3d | SpO2:%3d%% (Conf:%2d%%) | Temp:%4.1fC | BAT:%.2fV(%d%%%s) | EWS:%d | Seg:%u | BLE:%s | LCD:%s\n",
+            const bioData& rawBio = sensorManager.getLastBioData();
+            Serial.printf("[%02d:%02d:%02d] HR:%3d | SpO2:%3d%% (Conf:%2d%%) | Skin:%4.1fC Body:%4.1fC(%s) | BAT:%.2fV(%d%%%s) | EWS:%d | Seg:%u | BLE:%s | LCD:%s | RAW st:%u hr:%u spo2:%u conf:%u R:%.2f fifo:%u\n",
                           now.hour(), now.minute(), now.second(),
-                          vitalData.heartRate, vitalData.spO2, vitalData.confidence, vitalData.coreTemp,
+                          vitalData.heartRate, vitalData.spO2, vitalData.confidence,
+                          vitalData.rawSkinTemp > -900.0f ? vitalData.rawSkinTemp : 0.0f,
+                          vitalData.tempValid ? vitalData.coreTemp : 0.0f,
+                          vitalData.tempValid ? "valid" : "none",
                           vitalData.battery.voltage, vitalData.battery.percentage,
                           vitalData.battery.isCharging ? "+" : "",
                           ews.score,
                           static_cast<unsigned>(stats.pendingSegments),
                           bleState,
-                          scrState);
+                          scrState,
+                          rawBio.status, rawBio.heartRate, rawBio.oxygen, rawBio.confidence,
+                          rawBio.rValue, static_cast<unsigned>(sensorManager.getLastFifoCount()));
         }
     }
 

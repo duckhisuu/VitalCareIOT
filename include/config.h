@@ -42,23 +42,25 @@ constexpr int16_t  SCREEN_HEIGHT            = 240;
 // 3. THÔNG SỐ CẢM BIẾN & THUẬT TOÁN LÂM SÀNG
 // =============================================================================
 // Cảm biến thân nhiệt y tế MAX30205
-constexpr float    TEMP_OFFSET_C            = 5.4f;   // Độ chênh nhiệt độ bề mặt da cổ tay sang thân nhiệt lõi (Core Temp)
-constexpr float    SKIN_DETECT_THRESHOLD_C  = 28.0f;  // Ngưỡng nhiệt phát hiện tiếp xúc da (°C)
-constexpr float    TEMP_EMA_ALPHA           = 0.20f;  // Hệ số lọc EMA (Exponential Moving Average)
+constexpr float    TEMP_OFFSET_C             = 5.4f;   // Độ chênh nhiệt độ bề mặt da cổ tay sang thân nhiệt lõi (Core Temp)
+constexpr float    SKIN_DETECT_THRESHOLD_C   = 29.5f;  // Ngưỡng nhiệt phát hiện tiếp xúc da (°C) khi có tín hiệu quang học
+constexpr float    SKIN_DIRECT_DETECT_C      = 31.0f;  // Ngưỡng nhiệt phát hiện tiếp xúc da độc lập (°C, cao hơn nền PCB ~28-29°C)
+constexpr float    SKIN_RELEASE_HYSTERESIS_C = 0.4f;   // Độ trễ nhả tiếp xúc da (°C) chống nhấp nháy
+constexpr float    TEMP_EMA_ALPHA            = 0.35f;  // Hệ số lọc EMA phản hồi nhiệt nhanh (~2x)
 
 // Cảm biến quang học MAX32664A + MAX30101 (SparkFun SEN-15219) - Cấu hình chuyên biệt CỔ TAY (Wrist Profile)
 constexpr int8_t   BIO_RESET_PIN            = -1;
 constexpr int8_t   BIO_MFIO_PIN             = -1;
-constexpr uint8_t  BIO_MIN_CONFIDENCE       = 10;     // Ngưỡng tin cậy 10% (phù hợp với biên độ xung mạch nhỏ ở cổ tay)
+constexpr uint8_t  BIO_MIN_CONFIDENCE       = 20;     // Ngưỡng tin cậy 20% (lọc nhiễu xung mạch yếu ở cổ tay)
 constexpr uint8_t  BIO_VALID_STATUS         = 2;      // Status >= 1 hoặc 2: Phát hiện bề mặt mô da cổ tay
 constexpr int      BIO_MIN_VALID_HR         = 35;     // Nhịp tim tối thiểu hợp lệ (bpm)
-constexpr int      BIO_MIN_RAW_SPO2         = 40;     // SpO2 thô tối thiểu hợp lệ (%) (hạ xuống 40 để nhạy hơn với mô da dày)
+constexpr int      BIO_MIN_RAW_SPO2         = 70;     // SpO2 thô tối thiểu hợp lệ (%) (loại bỏ nhiễu khởi động gây EWS=3 giả)
 constexpr int      BIO_MIN_VALID_SPO2       = 70;     // SpO2 tối thiểu hợp lệ hiển thị (%)
 constexpr int      BIO_MAX_VALID_SPO2       = 100;    // SpO2 tối đa (%)
 constexpr float    WRIST_HR_CALIBRATION_COEFF = 0.88f; // Hệ số hiệu chuẩn nhịp tim cổ tay (triệt tiêu sóng dicrotic dội, đưa 7x về chuẩn 6x)
 constexpr uint32_t OPTICAL_TIMEOUT_MS       = 1500;   // Timeout ngắt tín hiệu quang học cực nhanh (1.5 giây khi bỏ tay ra là dừng ngay)
 constexpr uint32_t SPO2_HOLD_TIMEOUT_MS     = 25000;  // Timeout giữ mẫu SpO2 ổn định (25 giây) khi đang đeo trên cổ tay
-constexpr uint32_t BIO_POLL_INTERVAL_MS     = 200;    // Chu kỳ đọc FIFO Bio Hub 200ms (~5Hz) nhạy hơn và bắt nhịp nhanh
+constexpr uint32_t BIO_POLL_INTERVAL_MS     = 100;    // Chu kỳ đọc & xả FIFO Bio Hub 100ms (10Hz) chống dồn FIFO
 
 // =============================================================================
 // 4. CHU KỲ HOẠT ĐỘNG HỆ THỐNG, TIẾT KIỆM PIN & MÚI GIỜ (POWER & TIMING)
@@ -180,6 +182,7 @@ namespace MedicalColors {
 // 8. GIAO THỨC BLUETOOTH LOW ENERGY — CHUẨN BLE_PROTOCOL.md (FLUTTER APP)
 // =============================================================================
 constexpr const char* BLE_DEVICE_PREFIX      = "VitalCare"; // Tên quảng bá động: VitalCare-XXXX (4 hex cuối MAC)
+constexpr const char* BLE_FIXED_DEVICE_NAME  = "VC-DEMO-BN01"; // Giữ nguyên tên thiết bị demo khớp DB & Mobile App
 constexpr uint8_t     BLE_PROTOCOL_VERSION   = 1;           // Phiên bản giao thức = 1
 constexpr uint16_t    BLE_TARGET_MTU         = 185;         // MTU đề nghị theo BLE_PROTOCOL.md (185 bytes)
 constexpr const char* BLE_SERVICE_UUID       = "06b40001-765e-4d79-a126-f95ef3affd61";

@@ -737,8 +737,9 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
     }
 
     // 3. Cập nhật Card 2: Oxy máu SpO2 sắc nét
-    if (data.spO2 != _cache.lastSpO2 || !_cache.isLayoutReady) {
-        _cache.lastSpO2 = data.spO2;
+    int spo2CacheKey = (data.spO2 > 0) ? data.spO2 : ((data.fingerDetected || data.heartRate > 0) ? -1 : 0);
+    if (spo2CacheKey != _cache.lastSpO2 || !_cache.isLayoutReady) {
+        _cache.lastSpO2 = spo2CacheKey;
         if (data.spO2 > 0) {
             char spo2Buf[8];
             snprintf(spo2Buf, sizeof(spo2Buf), "%d", data.spO2);
@@ -758,7 +759,9 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
     }
 
     // 4. Cập nhật Card 3: Thân nhiệt sắc nét
-    int currentTempTenths = (int)(data.coreTemp * 10.0f);
+    int currentTempTenths = (data.tempValid && data.coreTemp > 0.0f)
+                                ? static_cast<int>(lroundf(data.coreTemp * 10.0f))
+                                : -1;
     if (currentTempTenths != _cache.lastTempTenths || !_cache.isLayoutReady) {
         _cache.lastTempTenths = currentTempTenths;
         if (data.tempValid && data.coreTemp > 0.0f) {
@@ -773,7 +776,8 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         _tft.setTextSize(1.0f);
         _tft.setTextDatum(textdatum_t::middle_center);
         _tft.setTextColor(MedicalColors::TEMP_PILL_TXT, MedicalColors::TEMP_PILL_BG);
-        const char* tempStatus = (data.coreTemp >= 34.0f) ? "Đã tiếp xúc" : (data.tempValid ? "Đang đo" : "Chờ tiếp xúc");
+        const char* tempStatus = (data.tempValid && data.coreTemp >= 34.0f) ? "Đã tiếp xúc" :
+                                 (data.rawSkinTemp >= SKIN_DETECT_THRESHOLD_C ? "Đang ổn định" : "Chờ tiếp xúc");
         _tft.drawString(tempStatus, 265, 130);
     }
 
