@@ -52,20 +52,14 @@ LGFX_ES3C28P::LGFX_ES3C28P() {
 // BỘ QUẢN LÝ GIAO DIỆN DISPLAY MANAGER
 // =============================================================================
 DisplayManager::DisplayManager() 
-    : _chartSprite(&_tft),
-      _numSprite(&_tft),
+    : _numSprite(&_tft),
       _screenMode(ScreenMode::LIVE_DASHBOARD), 
       _prevNormalMode(ScreenMode::LIVE_DASHBOARD),
       _bleConnected(false),
       _bleRealtime(false),
       _criticalSilenced(false),
       _screenSleeping(false),
-      _screenDimmed(false),
-      _ppgHead(0),
-      _ppgPhase(0.0f) {
-    for (size_t i = 0; i < PPG_BUFFER_SIZE; i++) {
-        _ppgBuffer[i] = 40;
-    }
+      _screenDimmed(false) {
 }
 
 bool DisplayManager::begin() {
@@ -74,10 +68,6 @@ bool DisplayManager::begin() {
     _tft.loadFont(vlw_segoe_vietnamese);
     _tft.setBrightness(LCD_DEFAULT_BRIGHTNESS);
     _tft.setRotation(LCD_ROTATION);
-
-    // Khởi tạo sprite đệm biểu đồ (292x88) chống chớp nháy (Zero-Flicker Double Buffering)
-    _chartSprite.setColorDepth(16);
-    _chartSprite.createSprite(292, 88);
 
     // Khởi tạo sprite số sắc nét (92x44) sử dụng Font4 nguyên bản
     _numSprite.setColorDepth(16);
@@ -112,7 +102,7 @@ void DisplayManager::nextScreen() {
         acknowledgeCriticalAlert();
         return;
     }
-    uint8_t next = (static_cast<uint8_t>(_screenMode) + 1) % 5;
+    uint8_t next = (static_cast<uint8_t>(_screenMode) + 1) % 4;
     setScreenMode(static_cast<ScreenMode>(next));
 }
 
@@ -122,7 +112,7 @@ void DisplayManager::prevScreen() {
         return;
     }
     uint8_t cur = static_cast<uint8_t>(_screenMode);
-    uint8_t prev = (cur == 0) ? 4 : (cur - 1);
+    uint8_t prev = (cur == 0) ? 3 : (cur - 1);
     setScreenMode(static_cast<ScreenMode>(prev));
 }
 
@@ -204,14 +194,6 @@ void DisplayManager::drawShieldCheckIcon(int16_t x, int16_t y, uint16_t color) {
     _tft.fillTriangle(x - 6, y + 1, x + 6, y + 1, x, y + 8, color);
     _tft.drawLine(x - 3, y, x - 1, y + 2, MedicalColors::BG);
     _tft.drawLine(x - 1, y + 2, x + 3, y - 3, MedicalColors::BG);
-}
-
-void DisplayManager::drawPerfusionIcon(int16_t x, int16_t y, uint16_t color) {
-    _tft.drawLine(x - 6, y, x - 3, y, color);
-    _tft.drawLine(x - 3, y, x - 1, y - 5, color);
-    _tft.drawLine(x - 1, y - 5, x + 1, y + 5, color);
-    _tft.drawLine(x + 1, y + 5, x + 3, y, color);
-    _tft.drawLine(x + 3, y, x + 6, y, color);
 }
 
 void DisplayManager::drawCloudSyncIcon(int16_t x, int16_t y, uint16_t color) {
@@ -424,9 +406,6 @@ void DisplayManager::drawStaticLayout() {
         case ScreenMode::LIVE_DASHBOARD:
             drawStaticLiveDashboard();
             break;
-        case ScreenMode::PPG_CHART:
-            drawStaticPPGChart();
-            break;
         case ScreenMode::TREND_CHART:
             drawStaticTrendChart();
             break;
@@ -477,32 +456,10 @@ void DisplayManager::drawStaticLiveDashboard() {
     _tft.fillRoundRect(6, 156, 308, 62, 8, MedicalColors::CARD_BG);
     _tft.drawRoundRect(6, 156, 308, 62, 8, MedicalColors::CARD_BORDER);
 
-    drawPaginationDots(0, 5);
+    drawPaginationDots(0, 4);
 }
 
-// MÀN HÌNH 2: BIỂU ĐỒ SÓNG MẠCH PPG 100Hz
-void DisplayManager::drawStaticPPGChart() {
-    // Khung hiển thị sóng PPG (x=6, y=24, w=308, h=120, r=8)
-    _tft.fillRoundRect(6, 24, 308, 120, 8, MedicalColors::CARD_BG);
-    _tft.drawRoundRect(6, 24, 308, 120, 8, MedicalColors::CARD_BORDER);
-
-    // Badge tần số lấy mẫu góc trên phải
-    _tft.fillRoundRect(246, 28, 58, 16, 4, MedicalColors::PILL_HEADER);
-    _tft.setTextSize(1.0f);
-    _tft.setTextDatum(textdatum_t::middle_center);
-    _tft.setTextColor(MedicalColors::TEXT_DIM, MedicalColors::PILL_HEADER);
-    _tft.drawString("100Hz", 275, 36);
-
-    // 4 Card chỉ số 2x2 bo tròn phía dưới
-    _tft.fillRoundRect(6, 148, 150, 26, 6, MedicalColors::PILL_HEADER);
-    _tft.fillRoundRect(164, 148, 150, 26, 6, MedicalColors::PILL_HEADER);
-    _tft.fillRoundRect(6, 178, 150, 26, 6, MedicalColors::PILL_HEADER);
-    _tft.fillRoundRect(164, 178, 150, 26, 6, MedicalColors::PILL_HEADER);
-
-    drawPaginationDots(1, 5);
-}
-
-// MÀN HÌNH 3: BIỂU ĐỒ XU HƯỚNG RIÊNG (3 CHỈ SỐ VỚI TRỤC DỌC 0-150)
+// MÀN HÌNH 2: BIỂU ĐỒ XU HƯỚNG RIÊNG (3 CHỈ SỐ VỚI TRỤC DỌC 0-150)
 void DisplayManager::drawStaticTrendChart() {
     // Khung đồ thị xu hướng toàn màn hình (x=6, y=24, w=308, h=168, r=6)
     _tft.fillRoundRect(6, 24, 308, 168, 6, MedicalColors::CARD_BG);
@@ -545,10 +502,10 @@ void DisplayManager::drawStaticTrendChart() {
     // Vạch ngăn cách trục dọc với canvas đồ thị (x=32, từ y=52 đến y=163)
     _tft.drawFastVLine(32, 52, 112, MedicalColors::GRID_LINE);
 
-    drawPaginationDots(2, 5);
+    drawPaginationDots(1, 4);
 }
 
-// MÀN HÌNH 4: LỊCH SỬ ĐO SỐ RIÊNG (DANH SÁCH BẢN GHI NHIỀU DÒNG + PHÂN TRANG)
+// MÀN HÌNH 3: LỊCH SỬ ĐO SỐ RIÊNG (DANH SÁCH BẢN GHI NHIỀU DÒNG + PHÂN TRANG)
 void DisplayManager::drawStaticHistoryLog() {
     // Header cột bảng số liệu ở y = 28..32 với cỡ chữ 0.75f nhỏ gọn
     _tft.fillRect(6, 24, 308, 16, MedicalColors::BG);
@@ -573,10 +530,10 @@ void DisplayManager::drawStaticHistoryLog() {
     // Thanh điều hướng phân trang bo tròn viên thuốc ở y = 198 (h=22)
     _tft.fillRoundRect(95, 198, 130, 20, 10, MedicalColors::PILL_HEADER);
 
-    drawPaginationDots(3, 5);
+    drawPaginationDots(2, 4);
 }
 
-// MÀN HÌNH 5: HỆ THỐNG & BỘ NHỚ OFFLINE (2x2 GRID)
+// MÀN HÌNH 4: HỆ THỐNG & BỘ NHỚ OFFLINE (2x2 GRID)
 void DisplayManager::drawStaticSystemOffline() {
     // Card 1: DUNG LƯỢNG PIN (x=6, y=26, w=150, h=92, r=8)
     _tft.fillRoundRect(6, 26, 150, 92, 8, MedicalColors::CARD_BG);
@@ -614,7 +571,7 @@ void DisplayManager::drawStaticSystemOffline() {
     _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::CARD_BG);
     _tft.drawString("CẢM BIẾN I2C", 192, 136);
 
-    drawPaginationDots(4, 5);
+    drawPaginationDots(3, 4);
 }
 
 // MÀN HÌNH 5: CẢNH BÁO NGUY KỊCH (MODAL TẮT CÒI BÁO ĐỘNG)
@@ -632,7 +589,7 @@ void DisplayManager::drawStaticCriticalAlert(int ewsScore) {
     _tft.setTextDatum(textdatum_t::middle_center);
     _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::EWS_CRIT_TXT);
     char alertBanner[48];
-    snprintf(alertBanner, sizeof(alertBanner), "CẢNH BÁO NGUY KỊCH (EWS: %d)", ewsScore);
+    snprintf(alertBanner, sizeof(alertBanner), "CẢNH BÁO KHẨN CẤP (NEWS2: %d)", ewsScore);
     _tft.drawString(alertBanner, 165, 25);
 
     // 3 Card chỉ số nguy kịch (SpO2, Nhịp tim, Thân nhiệt)
@@ -752,8 +709,9 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         _tft.setTextSize(1.0f);
         _tft.setTextDatum(textdatum_t::middle_center);
         _tft.setTextColor(MedicalColors::SPO2_PILL_TXT, MedicalColors::SPO2_PILL_BG);
-        const char* spo2Status = (data.spO2 >= 95) ? "Ổn định" : 
-                                 ((data.spO2 > 0)  ? "Cảnh báo" : 
+        const char* spo2Status = (data.spO2 >= 96) ? "Ổn định" :
+                                 (data.spO2 >= 94) ? "Theo dõi" :
+                                 ((data.spO2 > 0)  ? "Cảnh báo" :
                                  ((data.fingerDetected || data.heartRate > 0) ? "Đang đo..." : "Chưa đo"));
         _tft.drawString(spo2Status, 160, 130);
     }
@@ -821,7 +779,7 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
             _tft.drawString("CHỜ TIẾP XÚC DA", 36, 175);
         } else {
             char ewsTitle[48];
-            snprintf(ewsTitle, sizeof(ewsTitle), "EWS: %d • %s", ews.score, ews.statusTitle);
+            snprintf(ewsTitle, sizeof(ewsTitle), "NEWS2: %d • %s", ews.score, ews.statusTitle);
             if (_tft.textWidth(ewsTitle) > 268) {
                 snprintf(ewsTitle, sizeof(ewsTitle), "%s", ews.statusTitle);
             }
@@ -832,164 +790,6 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         _tft.setTextColor(bannerSub, bannerBg);
         _tft.drawString(ews.statusDesc, 36, 196);
     }
-}
-
-void DisplayManager::pushPPGSample(int rawValue) {
-    _ppgBuffer[_ppgHead] = static_cast<int16_t>(rawValue);
-    _ppgHead = (_ppgHead + 1) % PPG_BUFFER_SIZE;
-}
-
-void DisplayManager::updatePPGChartScreen(const DateTime& now, const SensorData& data) {
-    uint32_t curUnix = now.unixtime();
-    if (!_cache.isLayoutReady) {
-        drawStaticPPGChart();
-        drawUniversalHeader(now, "SÓNG MẠCH PPG", data.battery, false);
-        _cache.lastBatPercent   = data.battery.percentage;
-        _cache.lastBatCharging  = data.battery.isCharging;
-        _cache.lastBleConnected = _bleConnected;
-        _cache.isLayoutReady    = true;
-    } else {
-        if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
-        if (data.battery.percentage != _cache.lastBatPercent || data.battery.isCharging != _cache.lastBatCharging) {
-            updateHeaderBattery(data.battery, false);
-            _cache.lastBatPercent = data.battery.percentage;
-            _cache.lastBatCharging = data.battery.isCharging;
-        }
-        if (_bleConnected != _cache.lastBleConnected) {
-            updateHeaderBle(false);
-            _cache.lastBleConnected = _bleConnected;
-        }
-    }
-    _cache.lastSecond     = now.second();
-    _cache.lastHeaderUnix = curUnix;
-
-    const int16_t chartW = 292;
-    const int16_t chartH = 88;
-
-    // Render toàn bộ đồ thị trong Sprite đệm mượt (Zero-Flicker)
-    _chartSprite.fillSprite(MedicalColors::CARD_BG);
-
-    // Lưới tọa độ
-    for (int16_t y = 22; y <= 66; y += 22) {
-        _chartSprite.drawFastHLine(0, y, chartW, MedicalColors::GRID_LINE);
-    }
-    for (int16_t x = 45; x <= 250; x += 45) {
-        _chartSprite.drawFastVLine(x, 0, chartH, MedicalColors::GRID_LINE);
-    }
-
-    // Tiến pha theo tần số nhịp tim thực tế
-    float freq = (data.heartRate > 0) ? (data.heartRate / 60.0f) : 1.0f;
-    _ppgPhase += freq * 0.12f;
-    if (_ppgPhase >= 100.0f) _ppgPhase = 0.0f;
-
-    const int16_t chartBaseY = chartH - 12;
-    int16_t prevX = 0;
-    int16_t prevY = chartBaseY;
-    int16_t peakX = 0, peakY = 0;
-    int16_t maxWaveY = chartBaseY;
-
-    for (int16_t i = 0; i < chartW; i += 2) {
-        float xNorm = (i * 0.024f) + _ppgPhase;
-        float cycle = fmod(xNorm, 1.0f);
-        float wave = 0.0f;
-
-        if (data.heartRate > 0 || data.fingerDetected) {
-            float amp = constrain(data.confidence / 100.0f, 0.5f, 1.0f);
-            if (cycle < 0.22f) {
-                // Nhánh lên tâm thu (Systolic upstroke)
-                wave = sinf((cycle / 0.22f) * 1.57f) * amp;
-            } else if (cycle < 0.42f) {
-                // Giảm nhẹ đến khía dicrotic (Dicrotic notch)
-                wave = (cosf(((cycle - 0.22f) / 0.20f) * 1.57f) * 0.55f + 0.45f) * amp;
-            } else if (cycle < 0.62f) {
-                // Sóng phản hồi tâm trương (Diastolic peak)
-                wave = (0.45f + sinf(((cycle - 0.42f) / 0.20f) * 3.14f) * 0.22f) * amp;
-            } else {
-                // Hạ dần về đường đẳng điện
-                wave = (0.45f * cosf(((cycle - 0.62f) / 0.38f) * 1.57f)) * amp;
-            }
-        } else {
-            // Trạng thái chờ: dao động nhẹ đường nền
-            wave = 0.03f * sinf(cycle * 6.28f);
-        }
-
-        int16_t curX = i;
-        int16_t curY = chartBaseY - static_cast<int16_t>(wave * (chartH - 24));
-
-        uint16_t lineColor = (curX < 140) ? MedicalColors::HR_ICON : MedicalColors::SPO2_ICON;
-        _chartSprite.drawLine(prevX, prevY, curX, curY, lineColor);
-        _chartSprite.drawLine(prevX, prevY + 1, curX, curY + 1, lineColor);
-
-        if (curY < maxWaveY && (data.heartRate > 0 || data.fingerDetected)) {
-            maxWaveY = curY;
-            peakX = curX;
-            peakY = curY;
-        }
-
-        prevX = curX;
-        prevY = curY;
-    }
-
-    if (data.heartRate > 0 || data.fingerDetected) {
-        _chartSprite.fillCircle(peakX, peakY, 3, MedicalColors::TEXT_WHITE);
-        _chartSprite.drawCircle(peakX, peakY, 5, MedicalColors::HR_ICON);
-    }
-
-    // Đẩy sprite ra màn hình tức thì
-    _chartSprite.pushSprite(14, 30);
-
-    // 4 Card chỉ số bên dưới
-    _tft.setTextSize(1.0f);
-    _tft.setTextDatum(textdatum_t::middle_left);
-
-    // Card 1: Nhịp tim
-    _tft.fillRoundRect(6, 148, 150, 26, 6, MedicalColors::PILL_HEADER);
-    drawHeartIcon(18, 161, MedicalColors::HR_ICON);
-    _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::PILL_HEADER);
-    char bufHR[24];
-    snprintf(bufHR, sizeof(bufHR), "NHỊP TIM: %d bpm", data.heartRate);
-    _tft.drawString(bufHR, 28, 161);
-
-    // Card 2: Oxy máu
-    _tft.fillRoundRect(164, 148, 150, 26, 6, MedicalColors::PILL_HEADER);
-    drawOxygenIcon(176, 161, MedicalColors::SPO2_ICON);
-    _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::PILL_HEADER);
-    char bufSpO2[24];
-    if (data.spO2 > 0) {
-        snprintf(bufSpO2, sizeof(bufSpO2), "OXY MÁU: %d%%", data.spO2);
-    } else if (data.heartRate > 0 || data.fingerDetected) {
-        snprintf(bufSpO2, sizeof(bufSpO2), "OXY MÁU: Đang đo...");
-    } else {
-        snprintf(bufSpO2, sizeof(bufSpO2), "OXY MÁU: -- %%");
-    }
-    _tft.drawString(bufSpO2, 186, 161);
-
-    // Card 3: Độ tin cậy
-    _tft.fillRoundRect(6, 178, 150, 26, 6, MedicalColors::PILL_HEADER);
-    drawShieldCheckIcon(18, 191, MedicalColors::BAT_GREEN);
-    _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::PILL_HEADER);
-    char bufConf[24];
-    snprintf(bufConf, sizeof(bufConf), "TIN CẬY: %d%%", data.confidence);
-    _tft.drawString(bufConf, 28, 191);
-
-    // Card 4: Tưới máu (PI) tính toán động
-    _tft.fillRoundRect(164, 178, 150, 26, 6, MedicalColors::PILL_HEADER);
-    drawPerfusionIcon(176, 191, MedicalColors::TEMP_ICON);
-    _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::PILL_HEADER);
-    float dynamicPI = (data.heartRate > 0) ? constrain(data.confidence * 0.05f + 1.2f, 0.8f, 8.5f) : 0.0f;
-    char bufPI[24];
-    snprintf(bufPI, sizeof(bufPI), "TƯỚI MÁU: %.1f%%", dynamicPI);
-    _tft.drawString(bufPI, 186, 191);
-
-    // Dòng trạng thái khóa quang học (chiều dài ngắn gọn, không tràn lề)
-    uint16_t statusColor = (data.heartRate > 0) ? MedicalColors::BAT_GREEN : MedicalColors::TEXT_DIM;
-    _tft.fillRect(6, 206, 308, 18, MedicalColors::BG);
-    _tft.fillCircle(14, 214, 3, statusColor);
-    _tft.setTextSize(1.0f);
-    _tft.setTextDatum(textdatum_t::middle_left);
-    _tft.setTextColor(statusColor, MedicalColors::BG);
-    const char* statusTxt = (data.heartRate > 0) ? "Tín hiệu quang học ổn định" : "Chờ tiếp xúc cảm biến quang học";
-    _tft.drawString(statusTxt, 22, 214);
 }
 
 void DisplayManager::updateTrendChartScreen(const DateTime& now, const SensorData& data,
@@ -1208,9 +1008,10 @@ void DisplayManager::updateHistoryLogScreen(const DateTime& now, const SensorDat
                     uint16_t pillBg = MedicalColors::EWS_NORM_BG;
                     uint16_t pillTxt = MedicalColors::EWS_NORM_TXT;
 
-                    if (pkt.ewsScore >= 3) {
+                    bool isCritRow = (pkt.ewsScore >= 5) || ((pkt.statusFlags & 0x80) != 0);
+                    if (isCritRow) {
                         dotColor = MedicalColors::EWS_CRIT_TXT;
-                        statusStr = "Cấp cứu";
+                        statusStr = "Khẩn cấp";
                         pillBg = MedicalColors::EWS_CRIT_BG;
                         pillTxt = MedicalColors::EWS_CRIT_TXT;
                     } else if (pkt.ewsScore >= 1) {
@@ -1470,9 +1271,6 @@ void DisplayManager::update(const DateTime& now, const SensorData& data, const E
     switch (_screenMode) {
         case ScreenMode::LIVE_DASHBOARD:
             updateLiveDashboard(now, data, ews);
-            break;
-        case ScreenMode::PPG_CHART:
-            updatePPGChartScreen(now, data);
             break;
         case ScreenMode::TREND_CHART:
             updateTrendChartScreen(now, data, trendRecords, trendCount);

@@ -33,6 +33,7 @@ struct CsvWindowAccumulator {
     uint32_t      spo2Sum       = 0;
     uint16_t      spo2Count     = 0;
     uint8_t       maxEwsScore   = 0;
+    uint8_t       maxAlertLevel = 0;
     bool          hadAlert      = false;
 
     void reset(unsigned long nowMs) {
@@ -45,6 +46,7 @@ struct CsvWindowAccumulator {
         spo2Sum       = 0;
         spo2Count     = 0;
         maxEwsScore   = 0;
+        maxAlertLevel = 0;
         hadAlert      = false;
     }
 };
@@ -590,6 +592,9 @@ void loop() {
             if (ews.score > csvWindow.maxEwsScore) {
                 csvWindow.maxEwsScore = static_cast<uint8_t>(ews.score);
             }
+            if (static_cast<uint8_t>(ews.level) > csvWindow.maxAlertLevel) {
+                csvWindow.maxAlertLevel = static_cast<uint8_t>(ews.level);
+            }
             if (ews.score >= 1) {
                 csvWindow.hadAlert = true;
             }
@@ -629,11 +634,13 @@ void loop() {
                     rFlags |= BleSampleFlags::ALERT;
                 }
 
-                rec.flags    = rFlags;
-                rec.ewsScore = csvWindow.maxEwsScore;
+                rec.flags      = rFlags;
+                rec.ewsScore   = csvWindow.maxEwsScore;
+                rec.alertLevel = csvWindow.maxAlertLevel;
 
-                // Đưa vào bộ đệm RAM 60s (ép flush ngay nếu EWS >= 2 cảnh báo lâm sàng)
-                bool urgentFlush = (csvWindow.maxEwsScore >= 2);
+                // Đưa vào bộ đệm RAM 60s (ép flush ngay nếu có cảnh báo khẩn cấp CRITICAL hoặc NEWS2 >= 5)
+                bool urgentFlush = (csvWindow.maxAlertLevel >= static_cast<uint8_t>(AlertLevel::CRITICAL) ||
+                                    csvWindow.maxEwsScore >= 5);
                 if (storageManager.appendCsvRecord(rec, sensorManager.getTzMinutes(), urgentFlush)) {
                     historyCacheDirty = true;
                 }
@@ -688,7 +695,7 @@ void loop() {
             const char* bleState = !bleConn               ? "--"   :
                                    bleManager.isSyncing() ? "SYNC" : "LIVE";
             const bioData& rawBio = sensorManager.getLastBioData();
-            Serial.printf("[%02d:%02d:%02d] HR:%3d | SpO2:%3d%% (Conf:%2d%%) | Skin:%4.1fC Body:%4.1fC(%s) | BAT:%.2fV(%d%%%s) | EWS:%d | Seg:%u | BLE:%s | LCD:%s | RAW st:%u hr:%u spo2:%u conf:%u R:%.2f fifo:%u\n",
+            Serial.printf("[%02d:%02d:%02d] HR:%3d | SpO2:%3d%% (Conf:%2d%%) | Skin:%4.1fC Body:%4.1fC(%s) | BAT:%.2fV(%d%%%s) | NEWS2:%d | Seg:%u | BLE:%s | LCD:%s | RAW st:%u hr:%u spo2:%u conf:%u R:%.2f fifo:%u\n",
                           now.hour(), now.minute(), now.second(),
                           vitalData.heartRate, vitalData.spO2, vitalData.confidence,
                           vitalData.rawSkinTemp > -900.0f ? vitalData.rawSkinTemp : 0.0f,

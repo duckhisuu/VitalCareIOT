@@ -3,8 +3,8 @@
 #include "config.h"
 
 /**
- * @brief Bộ công cụ tính điểm cảnh báo sớm y tế EWS (Early Warning Score)
- * Dựa trên các chỉ số sinh tồn: Nhịp tim (HR), Nồng độ oxy (SpO2), Thân nhiệt lõi (Core Temp).
+ * @brief Bộ công cụ tính điểm cảnh báo sớm y tế NEWS2 (Royal College of Physicians)
+ * Dựa trên 3 chỉ số sinh tồn đo liên tục: Nhịp tim (HR), SpO2 (Scale 1), Thân nhiệt lõi (Core Temp).
  */
 class EWSEngine {
 public:

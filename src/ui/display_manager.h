@@ -57,10 +57,10 @@ struct DisplayCache {
 
 /**
  * @brief Bộ quản trị giao diện người dùng y tế cao cấp (Apple Watch / Garmin Style)
- * Hỗ trợ 5 màn hình:
+ * Hỗ trợ 4 màn hình chính + 1 modal cảnh báo khẩn cấp:
  * 1. Live Vital Dashboard (Màn hình chính)
- * 2. Biểu đồ sóng mạch quang học PPG 100Hz
- * 3. Lịch sử đo & Đồ thị xu hướng 3 đường (HR, SpO2, Thân nhiệt) + Cuộn phân trang
+ * 2. Đồ thị xu hướng 3 đường (HR, SpO2, Thân nhiệt)
+ * 3. Lịch sử đo số chi tiết + Cuộn phân trang
  * 4. Hệ thống & Quản lý bộ nhớ Offline (2x2 grid)
  * 5. Cảnh báo lâm sàng nguy kịch (Modal xác nhận tắt còi)
  */
@@ -90,9 +90,6 @@ public:
     // Cập nhật tức thì đồng hồ thanh tiêu đề đúng nhịp mỗi 1.00 giây (0ms trễ)
     void tickClock(const DateTime& now);
 
-    // Cập nhật sóng PPG thời gian thực
-    void pushPPGSample(int rawValue);
-
     // Xử lý xác nhận còi báo động khẩn cấp
     void acknowledgeCriticalAlert();
     bool isCriticalSilenced() const { return _criticalSilenced; }
@@ -112,7 +109,6 @@ public:
     void drawOxygenIcon(int16_t x, int16_t y, uint16_t color);
     void drawThermometerIcon(int16_t x, int16_t y, uint16_t color);
     void drawShieldCheckIcon(int16_t x, int16_t y, uint16_t color);
-    void drawPerfusionIcon(int16_t x, int16_t y, uint16_t color);
     void drawCloudSyncIcon(int16_t x, int16_t y, uint16_t color);
     void drawCpuIcon(int16_t x, int16_t y, uint16_t color);
     void drawSdIcon(int16_t x, int16_t y, uint16_t color);
@@ -120,7 +116,7 @@ public:
     void drawBatteryWidget(int16_t x, int16_t y, const BatteryInfo& bat, uint16_t bgColor = MedicalColors::BG);
     void drawWarningTriangleIcon(int16_t x, int16_t y, uint16_t color);
     void drawFingerprintIcon(int16_t x, int16_t y, uint16_t color);
-    void drawPaginationDots(uint8_t activeIndex, uint8_t totalDots = 5);
+    void drawPaginationDots(uint8_t activeIndex, uint8_t totalDots = 4);
 
     // Helper vẽ số cực kỳ sắc nét bằng Font4 qua Sprite (Zero-Flicker & Zero-Blur)
     void drawCardNumber(int16_t x, int16_t y, int16_t w, int16_t h, 
@@ -129,7 +125,6 @@ public:
 
 private:
     LGFX_ES3C28P      _tft;
-    lgfx::LGFX_Sprite _chartSprite; // Sprite đệm mượt cho biểu đồ PPG & Xu hướng
     lgfx::LGFX_Sprite _numSprite;   // Sprite số sắc nét không mờ
     DisplayCache      _cache;
     ScreenMode        _screenMode;
@@ -141,16 +136,9 @@ private:
     bool              _screenSleeping;
     bool              _screenDimmed;
 
-    // Buffer hiển thị sóng mạch PPG
-    static constexpr size_t PPG_BUFFER_SIZE = 140;
-    int16_t      _ppgBuffer[PPG_BUFFER_SIZE];
-    size_t       _ppgHead;
-    float        _ppgPhase;
-
     // Vẽ bố cục tĩnh từng màn hình
     void drawStaticLayout();
     void drawStaticLiveDashboard();
-    void drawStaticPPGChart();
     void drawStaticTrendChart();
     void drawStaticHistoryLog();
     void drawStaticSystemOffline();
@@ -158,7 +146,6 @@ private:
 
     // Cập nhật động từng màn hình (Differential Zero-Flicker)
     void updateLiveDashboard(const DateTime& now, const SensorData& data, const EWSResult& ews);
-    void updatePPGChartScreen(const DateTime& now, const SensorData& data);
     void updateTrendChartScreen(const DateTime& now, const SensorData& data,
                                 const VitalPacket* trendRecords, size_t trendCount);
     void updateHistoryLogScreen(const DateTime& now, const SensorData& data,

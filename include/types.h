@@ -2,13 +2,13 @@
 #include <Arduino.h>
 
 // =============================================================================
-// PHÂN CẤP MỨC ĐỘ CẢNH BÁO LÂM SÀNG
+// PHÂN CẤP MỨC ĐỘ CẢNH BÁO LÂM SÀNG (CHUẨN NEWS2 - ROYAL COLLEGE OF PHYSICIANS)
 // =============================================================================
 enum class AlertLevel : uint8_t {
     NO_PATIENT = 0,   // Chưa phát hiện bệnh nhân đeo thiết bị / tiếp xúc ngón tay
-    NORMAL     = 1,   // Tình trạng ổn định (EWS = 0)
-    WARNING    = 2,   // Cần theo dõi sát (EWS = 1 - 2)
-    CRITICAL   = 3    // Báo động nguy hiểm (EWS >= 3)
+    NORMAL     = 1,   // Tình trạng ổn định (NEWS2 = 0)
+    WARNING    = 2,   // Nguy cơ thấp: cần theo dõi (NEWS2 = 1 - 4, không có điểm đơn 3)
+    CRITICAL   = 3    // Nguy cơ đỏ/trung bình/cao: báo động (NEWS2 >= 5 hoặc có 1 chỉ số = 3 điểm)
 };
 
 // =============================================================================
@@ -38,10 +38,11 @@ struct SensorData {
 };
 
 // =============================================================================
-// CẤU TRÚC KẾT QUẢ ĐÁNH GIÁ ĐIỂM CẢNH BÁO SỚM EWS
+// CẤU TRÚC KẾT QUẢ ĐÁNH GIÁ ĐIỂM CẢNH BÁO SỚM NEWS2 (ROYAL COLLEGE OF PHYSICIANS)
 // =============================================================================
 struct EWSResult {
-    int score = 0;                      // Tổng điểm cảnh báo sớm EWS
+    int score = 0;                      // Tổng điểm cảnh báo sớm NEWS2 (0 - 8 với 3 thông số)
+    bool hasRedScore = false;           // true nếu có ít nhất 1 chỉ số đơn lẻ đạt 3 điểm (Red Score)
     AlertLevel level = AlertLevel::NO_PATIENT;
     const char* statusTitle = "";       // Tiêu đề trạng thái hiển thị
     const char* statusDesc = "";        // Diễn giải lâm sàng chi tiết
@@ -151,8 +152,9 @@ struct CsvRecord {
     uint16_t hr       = 0; // Trung bình nhịp tim hợp lệ (0 nếu BIO_INVALID)
     uint8_t  spo2     = 0; // Trung bình SpO2 hợp lệ (0 nếu SPO2_INVALID)
     uint8_t  conf     = 0; // Trung bình độ tin cậy nhịp tim (0 nếu BIO_INVALID)
-    uint8_t  flags    = 0; // BleSampleFlags bitmask
-    uint8_t  ewsScore = 0; // Lưu kèm điểm EWS phục vụ hiển thị lịch sử trên màn hình TFT
+    uint8_t  flags      = 0; // BleSampleFlags bitmask
+    uint8_t  ewsScore   = 0; // Lưu kèm điểm NEWS2 phục vụ hiển thị lịch sử trên màn hình TFT
+    uint8_t  alertLevel = 0; // Lưu kèm AlertLevel cao nhất trong cửa sổ 10s (Red Score / Medium / High)
 };
 
 // =============================================================================
@@ -168,15 +170,14 @@ enum class TouchGesture : uint8_t {
 };
 
 // =============================================================================
-// CHẾ ĐỘ MÀN HÌNH HIỂN THỊ (SCREEN NAVIGATION - 5 SCREENS CAROUSEL & MODAL)
+// CHẾ ĐỘ MÀN HÌNH HIỂN THỊ (SCREEN NAVIGATION - 4 SCREENS CAROUSEL & MODAL)
 // =============================================================================
 enum class ScreenMode : uint8_t {
-    LIVE_DASHBOARD  = 0,  // Màn hình 1: Dashboard sinh hiệu trực tiếp (3 thẻ + Banner EWS)
-    PPG_CHART       = 1,  // Màn hình 2: Biểu đồ sóng mạch PPG (Lưới 100Hz + 4 thẻ chỉ số)
-    TREND_CHART     = 2,  // Màn hình 3: Biểu đồ xu hướng riêng (3 chỉ số, màu sắc & trục Y chuẩn)
-    HISTORY_LOG     = 3,  // Màn hình 4: Lịch sử đo số riêng (danh sách bản ghi nhiều dòng + phân trang)
-    SYSTEM_OFFLINE  = 4,  // Màn hình 5: Hệ thống & Bộ nhớ Offline (2x2 grid Pin/Flash/BLE/I2C)
-    CRITICAL_ALERT  = 5   // Màn hình Cảnh báo nguy kịch (Modal xác nhận tắt còi)
+    LIVE_DASHBOARD  = 0,  // Màn hình 1: Dashboard sinh hiệu trực tiếp (3 thẻ + Banner NEWS2)
+    TREND_CHART     = 1,  // Màn hình 2: Biểu đồ xu hướng riêng (3 chỉ số, màu sắc & trục Y chuẩn)
+    HISTORY_LOG     = 2,  // Màn hình 3: Lịch sử đo số riêng (danh sách bản ghi nhiều dòng + phân trang)
+    SYSTEM_OFFLINE  = 3,  // Màn hình 4: Hệ thống & Bộ nhớ Offline (2x2 grid Pin/Flash/BLE/I2C)
+    CRITICAL_ALERT  = 4   // Màn hình Cảnh báo nguy kịch (Modal xác nhận tắt còi)
 };
 
 // =============================================================================

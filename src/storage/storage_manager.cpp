@@ -1,4 +1,5 @@
 #include "storage_manager.h"
+#include "algorithms/ews_engine.h"
 #include <algorithm>
 
 namespace {
@@ -48,6 +49,10 @@ void StorageManager::pushToUiRing(const CsvRecord& rec, int16_t tzMinutes) {
     pkt.tempCenti   = rec.t100;
     pkt.ewsScore    = rec.ewsScore;
     pkt.statusFlags = rec.flags;
+    // Bit 7 (0x80) chỉ dùng nội bộ trong _uiRing để phân biệt CRITICAL (Red Score / >=5) với WARNING (1-4)
+    if (rec.alertLevel >= static_cast<uint8_t>(AlertLevel::CRITICAL) || rec.ewsScore >= 5) {
+        pkt.statusFlags |= 0x80;
+    }
 
     _uiRing[_uiRingHead] = pkt;
     _uiRingHead = (_uiRingHead + 1) % UI_RING_CAPACITY;
@@ -81,7 +86,10 @@ void StorageManager::loadRecentFromSegmentFile(const String& path) {
             rec.spo2     = static_cast<uint8_t>(spo2);
             rec.conf     = static_cast<uint8_t>(conf);
             rec.flags    = static_cast<uint8_t>(flags);
-            rec.ewsScore = ((flags & BleSampleFlags::ALERT) != 0) ? 2 : 0;
+            float coreT  = ((flags & BleSampleFlags::TEMP_INVALID) == 0 && t100 > 0) ? (t100 / 100.0f) : 0.0f;
+            EWSResult ews = EWSEngine::evaluate(static_cast<int>(hr), static_cast<int>(spo2), coreT, hr > 0);
+            rec.ewsScore   = static_cast<uint8_t>(constrain(ews.score, 0, 255));
+            rec.alertLevel = static_cast<uint8_t>(ews.level);
             pushToUiRing(rec, DEFAULT_TZ_MINUTES);
         }
     }
