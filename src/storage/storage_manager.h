@@ -8,7 +8,7 @@
 /**
  * @brief Bộ quản trị lưu trữ Segment CSV #v3 chuẩn BLE_PROTOCOL.md v2 kết hợp Đệm RAM 60s siêu tiết kiệm điện
  * - Gom 6 bản ghi trung bình 10s (= 60 giây) trong RAM rồi mới ghi xuống LittleFS 1 lần (giảm 12x tiêu hao điện Flash).
- * - Lọc bỏ hoàn toàn các cửa sổ rỗng khi không đeo thiết bị.
+ * - Ghi đầy đủ mọi cửa sổ 10 giây (kể cả khi không đeo hoặc lỗi cảm biến, kèm cờ chất lượng; chỉ bỏ qua lúc DEMO_MODE).
  * - Quản lý danh mục Segment trong RAM (O(1) truy xuất status, pendingSegments, pendingBytes).
  * - Hỗ trợ đóng gói bất biến khi SYNC_START và xóa cuốn chiếu an toàn khi nhận SYNC_ACK(segmentId).
  * - Duy trì Ring-Buffer 64 mẫu trong RAM phục vụ vẽ biểu đồ Xu hướng & Lịch sử trên màn hình TFT không tốn đọc Flash.

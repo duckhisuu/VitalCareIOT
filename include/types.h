@@ -140,6 +140,7 @@ namespace BleStatusFlags {
     constexpr uint8_t SYNCING         = 0x04; // Đang truyền dữ liệu đồng bộ batch
     constexpr uint8_t LOG_OVERFLOW    = 0x08; // Bộ nhớ từng bị đầy và đã xóa FIFO segment cũ nhất
     constexpr uint8_t TEMP_CALIBRATED = 0x10; // Độ lệch nhiệt độ đã được hiệu chuẩn cá nhân
+    constexpr uint8_t DEMO_MODE       = 0x20; // Chế độ demo ALERT (chỉ bản debug): gói live chứa số giả lập, app KHÔNG gửi backend
 }
 
 // Mục 3.3: Opcode lệnh điều khiển trên Characteristic `control` (BLE Protocol v2)

@@ -133,7 +133,7 @@ static BleLivePacket buildBleLivePacket(const SensorData& d, const EWSResult& ew
     return pkt;
 }
 
-static BleStatusPacket buildBleStatusPacket(const SensorData& d, const StorageStats& stats) {
+static BleStatusPacket buildBleStatusPacket(const SensorData& d, const StorageStats& stats, bool isDemo) {
     BleStatusPacket st{};
     st.protocolVersion = BLE_PROTOCOL_VERSION; // 2
 
@@ -143,6 +143,7 @@ static BleStatusPacket buildBleStatusPacket(const SensorData& d, const StorageSt
     if (bleManager.isSyncing())           sFlags |= BleStatusFlags::SYNCING;
     if (storageManager.hasLogOverflow())  sFlags |= BleStatusFlags::LOG_OVERFLOW;
     if (sensorManager.isTempCalibrated()) sFlags |= BleStatusFlags::TEMP_CALIBRATED;
+    if (isDemo)                           sFlags |= BleStatusFlags::DEMO_MODE; // 0x20 (chỉ bản debug)
 
     st.flags           = sFlags;
     st.battery         = d.battery.percentage;
@@ -581,7 +582,7 @@ static void pollSerialTimeCommandNonBlocking() {
                         demoUntilMs   = millis() + static_cast<unsigned long>(seconds) * 1000UL;
                         if (demoUntilMs == 0) demoUntilMs = 1;
                         csvWindow.reset(millis());
-                        Serial.printf("[DEMO] Alert demo ON for %d s: SpO2 %d%%, HR %d bpm (simulated, excluded from CSV).\n",
+                        Serial.printf("[DEMO] Alert demo ON for %d s: SpO2 %d%%, HR %d bpm (simulated, status DEMO_MODE=0x20, excluded from CSV).\n",
                                       seconds, demoSpO2, demoHeartRate);
                     }
                     forceUiRefresh = true;
@@ -739,9 +740,10 @@ void loop() {
         }
 
         // Chốt sổ mỗi 10 giây (CSV_WINDOW_INTERVAL_MS = 10000ms) -> CSV #v3
+        // KAN-171: Ghi bản ghi cho MỌI cửa sổ 10 giây (kể cả khi không đeo hoặc lỗi cảm biến, kèm cờ chất lượng)
+        // để khớp thiết bị A và mục 4.6 đặc tả; chỉ bỏ qua khi đang ở chế độ demo ALERT (!isDemo).
         if (currentMillis - csvWindow.windowStartMs >= CSV_WINDOW_INTERVAL_MS) {
-            // Lưu khi không phải chế độ demo và có nhịp tim hợp lệ HOẶC đang đeo ấm da >= 30°C
-            if (!isDemo && (csvWindow.hrCount > 0 || skinWorn)) {
+            if (!isDemo) {
                 CsvRecord rec{};
                 rec.ts = sensorManager.getRecordTimestamp();
 
@@ -751,11 +753,16 @@ void loop() {
                 }
                 if (csvWindow.skinCount > 0) {
                     rec.t100 = static_cast<int16_t>(lroundf((csvWindow.skinSum / csvWindow.skinCount) * 100.0f));
+                    if (vitalData.bodyTemp.hasEstimate()) {
+                        rec.tb100 = static_cast<int16_t>(lroundf(vitalData.bodyTemp.bodyC * 100.0f));
+                    }
+                    rFlags |= computeTemperatureFlags(true, vitalData.bodyTemp);
+                } else {
+                    // Toàn bộ cửa sổ 10s lỗi đọc MAX30205: t100 = 0, tb100 = 0, TEMP_INVALID (0x02) + TEMP_UNSTABLE (0x40)
+                    BodyTempInfo errTemp = vitalData.bodyTemp;
+                    errTemp.state = BodyTempState::Unavailable;
+                    rFlags |= computeTemperatureFlags(false, errTemp);
                 }
-                if (vitalData.bodyTemp.hasEstimate()) {
-                    rec.tb100 = static_cast<int16_t>(lroundf(vitalData.bodyTemp.bodyC * 100.0f));
-                }
-                rFlags |= computeTemperatureFlags(csvWindow.skinCount > 0, vitalData.bodyTemp);
 
                 if (csvWindow.hrCount > 0) {
                     rec.hr   = static_cast<uint16_t>((csvWindow.hrSum + (csvWindow.hrCount / 2)) / csvWindow.hrCount);
@@ -801,8 +808,20 @@ void loop() {
         StorageStats stats = storageManager.getStats(); // O(1) từ RAM cache, 0 đọc Flash
         bool bleConn       = bleManager.isConnected();
         bool justConnected = bleManager.checkAndClearJustConnected();
+        static bool wasDemoMode = false;
+        bool demoChanged   = (isDemo != wasDemoMode);
+        wasDemoMode        = isDemo;
 
         displayManager.setBleStatus(bleConn, bleManager.isSyncing());
+        displayManager.setDemoMode(isDemo);
+        if (demoChanged && isDemo && displayManager.isScreenSleeping()) {
+            wakeScreenOnInteraction(); // Đánh thức màn hình để hiện ngay nhãn DEMO
+        }
+
+        // Gửi `status` TRƯỚC `live` và ép notify khi DEMO_MODE đổi trạng thái (KAN-172),
+        // đảm bảo app luôn nhận cờ 0x20 DEMO_MODE trước gói `live` giả lập đầu tiên.
+        BleStatusPacket statusPkt = buildBleStatusPacket(vitalData, stats, isDemo);
+        bleManager.updateStatusPacket(statusPkt, justConnected || demoChanged);
 
         // Gửi gói `live` 16 bytes đúng nhịp 1.00 Hz (bù pha chống trôi để đạt 60 ± 1 gói/phút theo ST-DEV-010)
         bool liveDue = (currentMillis - lastBleLiveTime >= BLE_LIVE_INTERVAL_MS);
@@ -815,10 +834,6 @@ void loop() {
             BleLivePacket livePkt = buildBleLivePacket(vitalData, ews, bleLiveSeq++);
             bleManager.sendLivePacket(livePkt);
         }
-
-        // Cập nhật `status` 19 bytes (luôn giữ READ mới nhất; tự notify khi đổi cờ/segment/pin hoặc mỗi 5 giây)
-        BleStatusPacket statusPkt = buildBleStatusPacket(vitalData, stats);
-        bleManager.updateStatusPacket(statusPkt, justConnected);
 
         // --- C. CHỈ VẼ MÀN HÌNH SPI KHI MÀN HÌNH ĐANG BẬT ---
         if (!displayManager.isScreenSleeping()) {
@@ -847,8 +862,9 @@ void loop() {
                                  (vitalData.bodyTemp.state == BodyTempState::Stabilizing) ? "stab"   :
                                  (vitalData.bodyTemp.state == BodyTempState::Measuring)   ? "meas"   :
                                  (vitalData.bodyTemp.state == BodyTempState::NotWorn)     ? "unworn" : "err";
-            Serial.printf("[%02d:%02d:%02d] HR:%3d | SpO2:%3d%% | Skin:%5.2fC Body:%5.2fC(%s,off=%.2f%s) | BAT:%.2fV(%d%%%s) | EWS:%d | Seg:%u | BLE:%s | LCD:%s | RAW st:%u hr:%u spo2:%u conf:%u fifo:%u\n",
+            Serial.printf("[%02d:%02d:%02d]%s HR:%3d | SpO2:%3d%% | Skin:%5.2fC Body:%5.2fC(%s,off=%.2f%s) | BAT:%.2fV(%d%%%s) | EWS:%d | Seg:%u | BLE:%s | LCD:%s | RAW st:%u hr:%u spo2:%u conf:%u fifo:%u\n",
                           now.hour(), now.minute(), now.second(),
+                          isDemo ? " [DEMO]" : "",
                           vitalData.heartRate, vitalData.spO2,
                           vitalData.skinTempValid ? vitalData.rawSkinTemp : 0.0f,
                           vitalData.bodyTemp.hasEstimate() ? vitalData.bodyTemp.bodyC : 0.0f,

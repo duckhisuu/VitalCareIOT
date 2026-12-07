@@ -57,6 +57,7 @@ DisplayManager::DisplayManager()
       _prevNormalMode(ScreenMode::LIVE_DASHBOARD),
       _bleConnected(false),
       _bleRealtime(false),
+      _demoMode(false),
       _criticalSilenced(false),
       _screenSleeping(false),
       _screenDimmed(false) {
@@ -354,6 +355,10 @@ void DisplayManager::drawUniversalHeader(const DateTime& now, const char* title,
         _tft.setTextColor(pctColor, MedicalColors::BG);
         _tft.drawString(batBuf, 272, 12);
     }
+
+    if (_demoMode) {
+        updateHeaderDemo(showDate);
+    }
 }
 
 void DisplayManager::updateHeaderTime(const DateTime& now, bool showDate) {
@@ -395,6 +400,32 @@ void DisplayManager::updateHeaderBle(bool showDate) {
     uint16_t bg = showDate ? MedicalColors::PILL_HEADER : MedicalColors::BG;
     _tft.fillRect(226, 4, 13, 16, bg);
     drawBleIcon(232, 12, _bleConnected);
+}
+
+void DisplayManager::updateHeaderDemo(bool showDate) {
+    if (showDate) {
+        // Khoảng trống giữa capsule ngày giờ (6..178) và capsule BLE/Pin (224..314)
+        _tft.fillRect(180, 3, 42, 18, MedicalColors::BG);
+        if (_demoMode) {
+            _tft.fillRoundRect(180, 3, 42, 18, 4, MedicalColors::EWS_WARN_BORDER);
+            _tft.setTextSize(0.85f);
+            _tft.setTextDatum(textdatum_t::middle_center);
+            _tft.setTextColor(MedicalColors::TEXT_BLACK, MedicalColors::EWS_WARN_BORDER);
+            _tft.drawString("DEMO", 201, 12);
+            _tft.setTextSize(1.0f);
+        }
+    } else {
+        // Khoảng trống giữa đồng hồ giữa (125..190) và icon BLE (226..314)
+        _tft.fillRect(191, 4, 33, 16, MedicalColors::BG);
+        if (_demoMode) {
+            _tft.fillRoundRect(191, 4, 33, 16, 4, MedicalColors::EWS_WARN_BORDER);
+            _tft.setTextSize(0.75f);
+            _tft.setTextDatum(textdatum_t::middle_center);
+            _tft.setTextColor(MedicalColors::TEXT_BLACK, MedicalColors::EWS_WARN_BORDER);
+            _tft.drawString("DEMO", 207, 12);
+            _tft.setTextSize(1.0f);
+        }
+    }
 }
 
 // =============================================================================
@@ -589,8 +620,19 @@ void DisplayManager::drawStaticCriticalAlert(int ewsScore) {
     _tft.setTextDatum(textdatum_t::middle_center);
     _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::EWS_CRIT_TXT);
     char alertBanner[48];
-    snprintf(alertBanner, sizeof(alertBanner), "CẢNH BÁO KHẨN CẤP (EWS: %d)", ewsScore);
-    _tft.drawString(alertBanner, 165, 25);
+    if (_demoMode) {
+        snprintf(alertBanner, sizeof(alertBanner), "CẢNH BÁO (EWS: %d)", ewsScore);
+        _tft.drawString(alertBanner, 144, 25);
+        // Nhãn DEMO nổi bật màu vàng chữ đen bên phải banner (KAN-172)
+        _tft.fillRoundRect(256, 14, 48, 22, 5, MedicalColors::BAT_BOLT);
+        _tft.setTextSize(0.85f);
+        _tft.setTextColor(MedicalColors::TEXT_BLACK, MedicalColors::BAT_BOLT);
+        _tft.drawString("DEMO", 280, 25);
+        _tft.setTextSize(1.0f);
+    } else {
+        snprintf(alertBanner, sizeof(alertBanner), "CẢNH BÁO KHẨN CẤP (EWS: %d)", ewsScore);
+        _tft.drawString(alertBanner, 165, 25);
+    }
 
     // 3 Card chỉ số nguy kịch (SpO2, Nhịp tim, Thân nhiệt)
     // Card SpO2
@@ -652,6 +694,7 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         _cache.lastBatPercent   = data.battery.percentage;
         _cache.lastBatCharging  = data.battery.isCharging;
         _cache.lastBleConnected = _bleConnected;
+        _cache.lastDemoMode     = _demoMode;
         _cache.isLayoutReady    = true;
     } else {
         if (curUnix != _cache.lastHeaderUnix) {
@@ -665,6 +708,10 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         if (_bleConnected != _cache.lastBleConnected) {
             updateHeaderBle(true);
             _cache.lastBleConnected = _bleConnected;
+        }
+        if (_demoMode != _cache.lastDemoMode) {
+            updateHeaderDemo(true);
+            _cache.lastDemoMode = _demoMode;
         }
     }
     _cache.lastSecond     = now.second();
@@ -822,6 +869,7 @@ void DisplayManager::updateTrendChartScreen(const DateTime& now, const SensorDat
         _cache.lastBatPercent   = data.battery.percentage;
         _cache.lastBatCharging  = data.battery.isCharging;
         _cache.lastBleConnected = _bleConnected;
+        _cache.lastDemoMode     = _demoMode;
         _cache.isLayoutReady    = true;
     } else {
         if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
@@ -833,6 +881,10 @@ void DisplayManager::updateTrendChartScreen(const DateTime& now, const SensorDat
         if (_bleConnected != _cache.lastBleConnected) {
             updateHeaderBle(false);
             _cache.lastBleConnected = _bleConnected;
+        }
+        if (_demoMode != _cache.lastDemoMode) {
+            updateHeaderDemo(false);
+            _cache.lastDemoMode = _demoMode;
         }
     }
     _cache.lastSecond     = now.second();
@@ -979,6 +1031,7 @@ void DisplayManager::updateHistoryLogScreen(const DateTime& now, const SensorDat
         _cache.lastBatPercent   = data.battery.percentage;
         _cache.lastBatCharging  = data.battery.isCharging;
         _cache.lastBleConnected = _bleConnected;
+        _cache.lastDemoMode     = _demoMode;
         _cache.isLayoutReady    = true;
     } else {
         if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
@@ -990,6 +1043,10 @@ void DisplayManager::updateHistoryLogScreen(const DateTime& now, const SensorDat
         if (_bleConnected != _cache.lastBleConnected) {
             updateHeaderBle(false);
             _cache.lastBleConnected = _bleConnected;
+        }
+        if (_demoMode != _cache.lastDemoMode) {
+            updateHeaderDemo(false);
+            _cache.lastDemoMode = _demoMode;
         }
     }
     _cache.lastSecond     = now.second();
@@ -1103,6 +1160,7 @@ void DisplayManager::updateSystemOfflineScreen(const DateTime& now, const Sensor
         _cache.lastBatPercent   = data.battery.percentage;
         _cache.lastBatCharging  = data.battery.isCharging;
         _cache.lastBleConnected = _bleConnected;
+        _cache.lastDemoMode     = _demoMode;
         _cache.isLayoutReady    = true;
     } else {
         if (curUnix != _cache.lastHeaderUnix) updateHeaderTime(now, false);
@@ -1114,6 +1172,10 @@ void DisplayManager::updateSystemOfflineScreen(const DateTime& now, const Sensor
         if (_bleConnected != _cache.lastBleConnected) {
             updateHeaderBle(false);
             _cache.lastBleConnected = _bleConnected;
+        }
+        if (_demoMode != _cache.lastDemoMode) {
+            updateHeaderDemo(false);
+            _cache.lastDemoMode = _demoMode;
         }
     }
     _cache.lastSecond     = now.second();
@@ -1229,9 +1291,10 @@ void DisplayManager::updateSystemOfflineScreen(const DateTime& now, const Sensor
 }
 
 void DisplayManager::updateCriticalAlertScreen(const DateTime& now, const SensorData& data, const EWSResult& ews) {
-    bool initialDraw = !_cache.isLayoutReady || (ews.score != _cache.lastEwsScore);
+    bool initialDraw = !_cache.isLayoutReady || (ews.score != _cache.lastEwsScore) || (_demoMode != _cache.lastDemoMode);
     if (initialDraw) {
         _cache.lastEwsScore = ews.score;
+        _cache.lastDemoMode = _demoMode;
         drawStaticCriticalAlert(ews.score);
         _cache.isLayoutReady = true;
     }

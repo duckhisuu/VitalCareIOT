@@ -53,6 +53,7 @@ struct DisplayCache {
     bool       lastBleRealtime         = false;
     bool       lastCardBleConnected    = false;
     bool       lastCardBleSyncing      = false;
+    bool       lastDemoMode            = false;
     uint16_t   lastPendingSegments     = 0xFFFF;
 };
 
@@ -81,6 +82,7 @@ public:
         _bleRealtime = isRealtime;
     }
     void setBleConnected(bool connected) { setBleStatus(connected, false); }
+    void setDemoMode(bool active) { _demoMode = active; }
 
     // Phương thức cập nhật chung cho toàn bộ giao diện theo ScreenMode hiện tại
     void update(const DateTime& now, const SensorData& data, const EWSResult& ews, 
@@ -132,6 +134,7 @@ private:
     ScreenMode        _prevNormalMode;
     bool              _bleConnected;
     bool              _bleRealtime;
+    bool              _demoMode;
     BatteryInfo       _lastBatInfo;
     bool              _criticalSilenced;
     bool              _screenSleeping;
@@ -160,4 +163,5 @@ private:
     void updateHeaderTime(const DateTime& now, bool showDate);
     void updateHeaderBattery(const BatteryInfo& bat, bool showDate);
     void updateHeaderBle(bool showDate);
+    void updateHeaderDemo(bool showDate);
 };
