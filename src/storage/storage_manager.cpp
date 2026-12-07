@@ -3,8 +3,9 @@
 #include <algorithm>
 
 namespace {
-constexpr const char* CSV_V2_HEADER = "#v2\nts,t100,hr,spo2,conf,flags\n";
-constexpr size_t      CSV_V2_HEADER_LEN = 31;
+// #v3: thêm cột tb100 (nhiệt độ cơ thể ước tính), đúng định dạng app đang đọc. Segment #v2 cũ trên Flash vẫn đồng bộ được.
+constexpr const char* CSV_V2_HEADER = "#v3\nts,t100,tb100,hr,spo2,conf,flags\n";
+constexpr size_t      CSV_V2_HEADER_LEN = 37;
 } // namespace
 
 StorageManager::StorageManager()
@@ -25,9 +26,10 @@ String StorageManager::getSegmentPath(uint16_t segmentId) const {
 }
 
 size_t StorageManager::formatCsvRow(const CsvRecord& rec, char* outBuf, size_t bufSize) const {
-    int n = snprintf(outBuf, bufSize, "%u,%d,%u,%u,%u,%u\n",
+    int n = snprintf(outBuf, bufSize, "%u,%d,%d,%u,%u,%u,%u\n",
                      rec.ts,
                      static_cast<int>(rec.t100),
+                     static_cast<int>(rec.tb100),
                      static_cast<unsigned>(rec.hr),
                      static_cast<unsigned>(rec.spo2),
                      static_cast<unsigned>(rec.conf),
@@ -46,9 +48,11 @@ void StorageManager::pushToUiRing(const CsvRecord& rec, int16_t tzMinutes) {
     }
     pkt.heartRate   = static_cast<uint8_t>(constrain(static_cast<int>(rec.hr), 0, 255));
     pkt.spO2        = rec.spo2;
-    pkt.tempCenti   = rec.t100;
+    // Lịch sử trên màn hình hiện nhiệt độ cơ thể ước tính; chưa có thì hiện nhiệt độ da
+    pkt.tempCenti   = rec.tb100 > 0 ? rec.tb100 : rec.t100;
     pkt.ewsScore    = rec.ewsScore;
-    pkt.statusFlags = rec.flags;
+    // Bỏ hai bit nhiệt độ của giao thức (0x40, 0x80): bit 0x80 trong _uiRing được dùng riêng cho hàng CRITICAL bên dưới
+    pkt.statusFlags = rec.flags & 0x3F;
     // Bit 7 (0x80) chỉ dùng nội bộ trong _uiRing để phân biệt CRITICAL (Red Score / >=5) với WARNING (1-4)
     if (rec.alertLevel >= static_cast<uint8_t>(AlertLevel::CRITICAL) || rec.ewsScore >= 5) {
         pkt.statusFlags |= 0x80;
@@ -77,16 +81,23 @@ void StorageManager::loadRecentFromSegmentFile(const String& path) {
         if (line.length() == 0 || line[0] < '0' || line[0] > '9') continue;
 
         unsigned int ts = 0, hr = 0, spo2 = 0, conf = 0, flags = 0;
-        int t100 = 0;
-        if (sscanf(line.c_str(), "%u,%d,%u,%u,%u,%u", &ts, &t100, &hr, &spo2, &conf, &flags) == 6) {
+        int t100 = 0, tb100 = 0;
+        // Dòng #v3 có 7 cột; dòng #v2 cũ có 6 cột và cột nhiệt độ của nó chính là nhiệt độ cơ thể ước tính
+        bool parsed = sscanf(line.c_str(), "%u,%d,%d,%u,%u,%u,%u", &ts, &t100, &tb100, &hr, &spo2, &conf, &flags) == 7;
+        if (!parsed) {
+            parsed = sscanf(line.c_str(), "%u,%d,%u,%u,%u,%u", &ts, &t100, &hr, &spo2, &conf, &flags) == 6;
+            tb100 = t100;
+        }
+        if (parsed) {
             CsvRecord rec{};
             rec.ts       = ts;
             rec.t100     = static_cast<int16_t>(t100);
+            rec.tb100    = static_cast<int16_t>(tb100);
             rec.hr       = static_cast<uint16_t>(hr);
             rec.spo2     = static_cast<uint8_t>(spo2);
             rec.conf     = static_cast<uint8_t>(conf);
             rec.flags    = static_cast<uint8_t>(flags);
-            float coreT  = ((flags & BleSampleFlags::TEMP_INVALID) == 0 && t100 > 0) ? (t100 / 100.0f) : 0.0f;
+            float coreT  = tb100 > 0 ? (tb100 / 100.0f) : 0.0f;
             EWSResult ews = EWSEngine::evaluate(static_cast<int>(hr), static_cast<int>(spo2), coreT, hr > 0);
             rec.ewsScore   = static_cast<uint8_t>(constrain(ews.score, 0, 255));
             rec.alertLevel = static_cast<uint8_t>(ews.level);

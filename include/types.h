@@ -78,6 +78,8 @@ namespace BleSampleFlags {
     constexpr uint8_t LOOSE        = 0x08; // Cảnh báo tiếp xúc lỏng / đang dò mạch
     constexpr uint8_t ALERT        = 0x10; // Cảnh báo vượt ngưỡng lâm sàng (EWS >= 1)
     constexpr uint8_t SPO2_INVALID = 0x20; // SpO2 chưa tính xong (spo2 == 0) hoặc nhịp tim không hợp lệ
+    constexpr uint8_t TEMP_UNSTABLE     = 0x40; // Chưa có nhiệt độ cơ thể (không đeo / chưa đủ ấm): bodyTemperatureX100 không dùng được
+    constexpr uint8_t TEMP_UNCALIBRATED = 0x80; // Nhiệt độ cơ thể ước tính bằng độ lệch mặc định, chưa hiệu chuẩn theo nhiệt kế
 }
 
 // Mục 3.2: Bit flags của gói `status` (19 bytes)
@@ -117,8 +119,8 @@ struct BleLivePacket {
     uint8_t  fingerStatus;     // Offset 10: 0=không có vật, 1=đang tính, 2=có vật, 3=tiếp xúc tốt
     uint8_t  flags;            // Offset 11: BleSampleFlags bitmask
     uint16_t seq;              // Offset 12: Số thứ tự gói tăng dần +1 mỗi gói
-    uint8_t  ewsScore;         // Offset 14: Byte dự phòng 1 -> Điểm cảnh báo sớm EWS (App cũ tự bỏ qua)
-    uint8_t  alertLevel;       // Offset 15: Byte dự phòng 2 -> Mức cảnh báo AlertLevel
+    int16_t  bodyTemperatureX100; // Offset 14: Nhiệt độ CƠ THỂ ước tính × 100 (-32768 nếu chưa có). App đọc hai byte này
+                                  //            là nhiệt độ cơ thể; điểm NEWS2 chỉ dùng trên thiết bị, không gửi qua đây.
 };
 
 // Mục 3.2: Gói `status` — Đúng 19 bytes (Little-Endian)
@@ -148,7 +150,8 @@ static_assert(sizeof(BleSyncHeader)   == 5,  "BleSyncHeader must be exactly 5 by
 // Bản ghi cửa sổ trung bình 10 giây (phục vụ đệm RAM 60s & xuất dòng CSV #v2)
 struct CsvRecord {
     uint32_t ts       = 0; // Epoch UTC (giây) ở cuối cửa sổ 10s (hoặc uptime giây nếu TIME_INVALID)
-    int16_t  t100     = 0; // Nhiệt độ trung bình × 100 (0 nếu TEMP_INVALID)
+    int16_t  t100     = 0; // Nhiệt độ DA trung bình × 100 (0 nếu TEMP_INVALID)
+    int16_t  tb100    = 0; // Nhiệt độ CƠ THỂ ước tính trung bình × 100 (0 nếu chưa có) — cột tb100 của CSV #v3
     uint16_t hr       = 0; // Trung bình nhịp tim hợp lệ (0 nếu BIO_INVALID)
     uint8_t  spo2     = 0; // Trung bình SpO2 hợp lệ (0 nếu SPO2_INVALID)
     uint8_t  conf     = 0; // Trung bình độ tin cậy nhịp tim (0 nếu BIO_INVALID)

@@ -182,7 +182,7 @@ namespace MedicalColors {
 // 8. GIAO THỨC BLUETOOTH LOW ENERGY — CHUẨN BLE_PROTOCOL.md (FLUTTER APP)
 // =============================================================================
 constexpr const char* BLE_DEVICE_PREFIX      = "VitalCare"; // Tên quảng bá động: VitalCare-XXXX (4 hex cuối MAC)
-constexpr const char* BLE_FIXED_DEVICE_NAME  = "VC-DEMO-BN01"; // Giữ nguyên tên thiết bị demo khớp DB & Mobile App
+constexpr const char* BLE_FIXED_DEVICE_NAME  = "";             // Rỗng: tên tự sinh VitalCare-XXXX theo MAC Bluetooth; điền tên (vd "VC-DEMO-BN01") để cố định
 constexpr uint8_t     BLE_PROTOCOL_VERSION   = 1;           // Phiên bản giao thức = 1
 constexpr uint16_t    BLE_TARGET_MTU         = 185;         // MTU đề nghị theo BLE_PROTOCOL.md (185 bytes)
 constexpr const char* BLE_SERVICE_UUID       = "06b40001-765e-4d79-a126-f95ef3affd61";

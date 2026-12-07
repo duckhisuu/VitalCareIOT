@@ -25,8 +25,10 @@ AudioAlarm     audioAlarm;
 // Bộ tích lũy cửa sổ trung bình 10 giây theo chuẩn BLE_PROTOCOL.md (Mục 1 & 3.6)
 struct CsvWindowAccumulator {
     unsigned long windowStartMs = 0;
-    float         tempSum       = 0.0f;
+    float         tempSum       = 0.0f;   // nhiệt độ cơ thể ước tính
     uint16_t      tempCount     = 0;
+    float         skinSum       = 0.0f;   // nhiệt độ da
+    uint16_t      skinCount     = 0;
     uint32_t      hrSum         = 0;
     uint32_t      confSum       = 0;
     uint16_t      hrCount       = 0;
@@ -40,6 +42,8 @@ struct CsvWindowAccumulator {
         windowStartMs = nowMs;
         tempSum       = 0.0f;
         tempCount     = 0;
+        skinSum       = 0.0f;
+        skinCount     = 0;
         hrSum         = 0;
         confSum       = 0;
         hrCount       = 0;
@@ -53,6 +57,23 @@ struct CsvWindowAccumulator {
 
 CsvWindowAccumulator csvWindow;
 uint16_t             bleLiveSeq             = 0;
+
+// CHẾ ĐỘ DEMO (lệnh Serial "ALERT"): trong một khoảng thời gian, thiết bị báo nhịp tim và SpO2 GIẢ LẬP thay cho số đo,
+// để trình diễn chuỗi cảnh báo vòng đeo -> điện thoại -> máy chủ -> cuộc gọi. Số giả lập đi vào màn hình, gói BLE và
+// log CSV như số đo thật: chỉ dùng với hồ sơ bệnh nhân demo. demoUntilMs = 0 là đang tắt.
+unsigned long demoUntilMs = 0;
+int           demoHeartRate = 0;
+int           demoSpO2      = 0;
+
+static bool demoAlertActive() {
+    if (demoUntilMs == 0) return false;
+    if (static_cast<long>(demoUntilMs - millis()) <= 0) {
+        demoUntilMs = 0;
+        if (Serial) Serial.println("[DEMO] Alert demo ended: back to measured values.");
+        return false;
+    }
+    return true;
+}
 
 unsigned long lastSampleTime           = 0;
 unsigned long lastBleLiveTime          = 0;
@@ -78,9 +99,15 @@ size_t      historyScrollOffset = 0;
 static BleLivePacket buildBleLivePacket(const SensorData& d, const EWSResult& ews, uint16_t seq) {
     BleLivePacket pkt{};
     pkt.epochUtc = sensorManager.getEpochUtc(); // 0 nếu chưa đồng bộ giờ UTC
-    pkt.temperatureX100 = (d.tempValid && d.coreTemp > 0.0f)
-                              ? static_cast<int16_t>(lroundf(d.coreTemp * 100.0f))
+    // Offset 4 là nhiệt độ DA; nhiệt độ cơ thể ước tính nằm ở offset 14 (đúng thứ tự app đọc)
+    bool skinValid = (d.tempValid && d.rawSkinTemp > 0.0f);
+    bool bodyValid = (d.tempValid && d.coreTemp > 0.0f);
+    pkt.temperatureX100 = skinValid
+                              ? static_cast<int16_t>(lroundf(d.rawSkinTemp * 100.0f))
                               : BLE_TEMP_INVALID_VALUE; // -32768 (0x8000) khi không hợp lệ
+    pkt.bodyTemperatureX100 = bodyValid
+                              ? static_cast<int16_t>(lroundf(d.coreTemp * 100.0f))
+                              : BLE_TEMP_INVALID_VALUE;
 
     bool hrValid   = (d.fingerDetected && d.heartRate > 0);
     bool spo2Valid = (hrValid && d.spO2 > 0 && d.spO2 <= 100);
@@ -92,7 +119,9 @@ static BleLivePacket buildBleLivePacket(const SensorData& d, const EWSResult& ew
 
     uint8_t flags = 0;
     if (!sensorManager.isTimeValid())          flags |= BleSampleFlags::TIME_INVALID;
-    if (!d.tempValid || d.coreTemp <= 0.0f)    flags |= BleSampleFlags::TEMP_INVALID;
+    if (!skinValid)                            flags |= BleSampleFlags::TEMP_INVALID;
+    if (!bodyValid)                            flags |= BleSampleFlags::TEMP_UNSTABLE;
+    else                                       flags |= BleSampleFlags::TEMP_UNCALIBRATED; // độ lệch da -> cơ thể là hằng số mặc định
     if (!hrValid)                              flags |= BleSampleFlags::BIO_INVALID;
     if (pkt.fingerStatus == 1)                 flags |= BleSampleFlags::LOOSE;
     if (hrValid && ews.score >= 1)             flags |= BleSampleFlags::ALERT;
@@ -100,8 +129,6 @@ static BleLivePacket buildBleLivePacket(const SensorData& d, const EWSResult& ew
 
     pkt.flags      = flags;
     pkt.seq        = seq;
-    pkt.ewsScore   = static_cast<uint8_t>(constrain(ews.score, 0, 255));
-    pkt.alertLevel = static_cast<uint8_t>(ews.level);
     return pkt;
 }
 
@@ -497,6 +524,25 @@ static void pollSerialTimeCommandNonBlocking() {
                         }
                     }
                     forceUiRefresh = true;
+                } else if (line.startsWith("ALERT") || line.startsWith("alert")) {
+                    // ALERT [spo2] [nhịp tim] [giây] -> số giả lập (mặc định 85%, 128 bpm, 90 giây); ALERT OFF để tắt
+                    String arg = line.substring(5);
+                    arg.trim();
+                    if (arg.equalsIgnoreCase("OFF")) {
+                        demoUntilMs = 0;
+                        Serial.println("[DEMO] Alert demo stopped: back to measured values.");
+                    } else {
+                        int spo2 = 85, hr = 128, seconds = 90;
+                        sscanf(arg.c_str(), "%d %d %d", &spo2, &hr, &seconds);
+                        demoSpO2      = constrain(spo2, 50, 100);
+                        demoHeartRate = constrain(hr, 20, 250);
+                        seconds       = constrain(seconds, 5, 600);
+                        demoUntilMs   = millis() + static_cast<unsigned long>(seconds) * 1000UL;
+                        if (demoUntilMs == 0) demoUntilMs = 1;
+                        Serial.printf("[DEMO] Alert demo ON for %d s: SpO2 %d%%, HR %d bpm (simulated, not measured).\n",
+                                      seconds, demoSpO2, demoHeartRate);
+                    }
+                    forceUiRefresh = true;
                 }
             }
         } else if (rxLen < sizeof(rxBuf) - 1) {
@@ -554,6 +600,13 @@ void loop() {
 
         // Lấy snapshot dữ liệu sinh tồn và thời gian địa phương
         SensorData vitalData = sensorManager.getLatestData();
+        if (demoAlertActive()) {
+            // Số giả lập thay cho số đo: có mạch, độ tin cậy cao, để app và máy chủ xử lý như một lần đo thật
+            vitalData.heartRate      = demoHeartRate;
+            vitalData.spO2           = demoSpO2;
+            vitalData.confidence     = 95;
+            vitalData.fingerDetected = true;
+        }
         DateTime now = sensorManager.getCurrentTime();
         bool patientDetected = (vitalData.fingerDetected && vitalData.heartRate > 0);
         bool justDetached    = (wasPatientDetected && !patientDetected);
@@ -577,6 +630,10 @@ void loop() {
         if (vitalData.tempValid && vitalData.coreTemp > 0.0f) {
             csvWindow.tempSum += vitalData.coreTemp;
             csvWindow.tempCount++;
+        }
+        if (vitalData.tempValid && vitalData.rawSkinTemp > 0.0f) {
+            csvWindow.skinSum += vitalData.rawSkinTemp;
+            csvWindow.skinCount++;
         }
         if (patientDetected) {
             csvWindow.hrSum   += static_cast<uint32_t>(vitalData.heartRate);
@@ -611,11 +668,18 @@ void loop() {
                 if (!sensorManager.isTimeValid()) {
                     rFlags |= BleSampleFlags::TIME_INVALID;
                 }
-                if (csvWindow.tempCount > 0) {
-                    rec.t100 = static_cast<int16_t>(lroundf((csvWindow.tempSum / csvWindow.tempCount) * 100.0f));
+                if (csvWindow.skinCount > 0) {
+                    rec.t100 = static_cast<int16_t>(lroundf((csvWindow.skinSum / csvWindow.skinCount) * 100.0f));
                 } else {
                     rec.t100 = 0;
                     rFlags |= BleSampleFlags::TEMP_INVALID;
+                }
+                if (csvWindow.tempCount > 0) {
+                    rec.tb100 = static_cast<int16_t>(lroundf((csvWindow.tempSum / csvWindow.tempCount) * 100.0f));
+                    rFlags |= BleSampleFlags::TEMP_UNCALIBRATED;
+                } else {
+                    rec.tb100 = 0;
+                    rFlags |= BleSampleFlags::TEMP_UNSTABLE;
                 }
 
                 rec.hr   = static_cast<uint16_t>((csvWindow.hrSum + (csvWindow.hrCount / 2)) / csvWindow.hrCount);
