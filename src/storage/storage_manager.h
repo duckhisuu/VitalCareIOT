@@ -6,7 +6,7 @@
 #include "types.h"
 
 /**
- * @brief Bộ quản trị lưu trữ Segment CSV #v2 chuẩn BLE_PROTOCOL.md kết hợp Đệm RAM 60s siêu tiết kiệm điện
+ * @brief Bộ quản trị lưu trữ Segment CSV #v3 chuẩn BLE_PROTOCOL.md v2 kết hợp Đệm RAM 60s siêu tiết kiệm điện
  * - Gom 6 bản ghi trung bình 10s (= 60 giây) trong RAM rồi mới ghi xuống LittleFS 1 lần (giảm 12x tiêu hao điện Flash).
  * - Lọc bỏ hoàn toàn các cửa sổ rỗng khi không đeo thiết bị.
  * - Quản lý danh mục Segment trong RAM (O(1) truy xuất status, pendingSegments, pendingBytes).
@@ -21,7 +21,7 @@ public:
 
     /**
      * @brief Đưa 1 bản ghi trung bình 10s vào bộ đệm RAM 60s (và tự động flush xuống Flash khi đủ 6 dòng hoặc khẩn cấp)
-     * @param rec Bản ghi cửa sổ 10s chuẩn CSV #v2
+     * @param rec Bản ghi cửa sổ 10s chuẩn CSV #v3
      * @param tzMinutes Múi giờ hiện tại để quy đổi giờ hiển thị trên màn hình TFT
      * @param flushImmediately true nếu cần ép ghi xuống Flash ngay lập tức (cảnh báo EWS, vừa tháo tay...)
      */

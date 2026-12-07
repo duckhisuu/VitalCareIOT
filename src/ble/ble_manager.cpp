@@ -91,7 +91,7 @@ bool BleManager::begin(const char* devicePrefix) {
     );
     _pCharControl->setCallbacks(this);
 
-    // 6. Characteristic `sync` (06b40004): NOTIFY — Truyền dữ liệu đồng bộ batch CSV #v2
+    // 6. Characteristic `sync` (06b40004): NOTIFY — Truyền dữ liệu đồng bộ batch CSV #v3
     _pCharSync = _pService->createCharacteristic(
         BLE_CHAR_SYNC_UUID,
         BLECharacteristic::PROPERTY_NOTIFY

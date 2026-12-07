@@ -3,9 +3,9 @@
 #include <algorithm>
 
 namespace {
-// #v3: thêm cột tb100 (nhiệt độ cơ thể ước tính), đúng định dạng app đang đọc. Segment #v2 cũ trên Flash vẫn đồng bộ được.
-constexpr const char* CSV_V2_HEADER = "#v3\nts,t100,tb100,hr,spo2,conf,flags\n";
-constexpr size_t      CSV_V2_HEADER_LEN = 37;
+// #v3: thêm cột tb100 (nhiệt độ cơ thể ước tính), đúng định dạng app đang đọc.
+constexpr const char* CSV_V3_HEADER = "#v3\nts,t100,tb100,hr,spo2,conf,flags\n";
+constexpr size_t      CSV_V3_HEADER_LEN = 37;
 } // namespace
 
 StorageManager::StorageManager()
@@ -121,7 +121,7 @@ bool StorageManager::begin(bool formatIfFailed) {
         LittleFS.mkdir(STORAGE_SEG_DIR);
     }
 
-    // Dọn dẹp thư mục nhị phân cũ (/vitals) nếu còn sót từ phiên bản trước để giải phóng 100% Flash cho CSV #v2
+    // Dọn dẹp thư mục nhị phân cũ (/vitals) nếu còn sót từ phiên bản trước để giải phóng 100% Flash cho CSV #v3
     if (LittleFS.exists(STORAGE_LEGACY_DIR)) {
         File oldRoot = LittleFS.open(STORAGE_LEGACY_DIR);
         if (oldRoot && oldRoot.isDirectory()) {
@@ -141,7 +141,7 @@ bool StorageManager::begin(bool formatIfFailed) {
 
     StorageStats stats = getStats();
     if (Serial) {
-        Serial.printf("[INIT] StorageManager (CSV #v2 + 60s RAM Buffer): Free %u KB / %u KB | Pending: %u segs (%u B)\n",
+        Serial.printf("[INIT] StorageManager (CSV #v3 + 60s RAM Buffer): Free %u KB / %u KB | Pending: %u segs (%u B)\n",
                       static_cast<unsigned>(stats.freeBytes / 1024),
                       static_cast<unsigned>(stats.totalBytes / 1024),
                       static_cast<unsigned>(stats.pendingSegments),
@@ -170,13 +170,13 @@ void StorageManager::scanExistingSegments() {
         int pos = name.indexOf("seg_");
         if (pos >= 0) {
             uint16_t id = static_cast<uint16_t>(name.substring(pos + 4, pos + 9).toInt());
-            if (id > 0 && sz > CSV_V2_HEADER_LEN) {
+            if (id > 0 && sz > CSV_V3_HEADER_LEN) {
                 SegmentMeta meta{};
                 meta.id      = id;
                 meta.bytes   = static_cast<uint32_t>(sz);
-                meta.records = static_cast<uint16_t>((sz - CSV_V2_HEADER_LEN) / 26 + 1);
+                meta.records = static_cast<uint16_t>((sz - CSV_V3_HEADER_LEN) / 34 + 1);
                 _segments.push_back(meta);
-            } else if (sz <= CSV_V2_HEADER_LEN) {
+            } else if (sz <= CSV_V3_HEADER_LEN) {
                 emptyFiles.push_back(String(STORAGE_SEG_DIR) + "/" + name);
             }
         }
@@ -290,7 +290,7 @@ bool StorageManager::flushRamBuffer() {
 
     size_t written = 0;
     if (isNewSegment) {
-        written += f.write(reinterpret_cast<const uint8_t*>(CSV_V2_HEADER), strlen(CSV_V2_HEADER));
+        written += f.write(reinterpret_cast<const uint8_t*>(CSV_V3_HEADER), CSV_V3_HEADER_LEN);
     }
     written += f.write(reinterpret_cast<const uint8_t*>(batchBuf), batchLen);
     size_t finalSize = f.size();
@@ -415,7 +415,7 @@ StorageStats StorageManager::getStats() {
     stats.fileCount       = static_cast<uint16_t>(_segments.size());
     stats.pendingSegments = static_cast<uint16_t>(_segments.size() + ((_ramCount > 0 && _activeSegmentBytes == 0) ? 1 : 0));
     stats.pendingBytes    = diskPendingBytes + _ramPendingBytes +
-                            ((_ramCount > 0 && _activeSegmentBytes == 0) ? static_cast<uint32_t>(strlen(CSV_V2_HEADER)) : 0);
+                            ((_ramCount > 0 && _activeSegmentBytes == 0) ? static_cast<uint32_t>(CSV_V3_HEADER_LEN) : 0);
     stats.totalRecords    = std::max<size_t>(diskRecords + _ramCount, _uiRingCount);
 
     // Ước tính số ngày lưu trữ (cửa sổ 10s = 8640 mẫu/ngày * ~34 bytes #v3 = ~294 KB/ngày nếu đeo 24/24)

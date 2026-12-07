@@ -36,6 +36,7 @@ class AlertFilter {
 public:
     EWSResult update(uint32_t nowMs, const SensorData& data);
     bool      acknowledge(uint32_t nowMs);
+    void      reset() { *this = AlertFilter{}; }
     bool      isCritical() const { return _activeCritical; }
     bool      isSoundOn() const  { return _lastResult.soundOn; }
     bool      isSilenced() const { return _silenced; }

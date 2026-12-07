@@ -12,12 +12,12 @@
 class StorageManager;
 
 /**
- * @brief Lớp quản trị BLE GATT Server chuẩn BLE_PROTOCOL.md v1 (Tương thích 100% App Flutter của nhóm)
+ * @brief Lớp quản trị BLE GATT Server chuẩn BLE_PROTOCOL.md v2 (Tương thích 100% App Flutter của nhóm)
  * - Tên quảng bá động: `VitalCare-XXXX` (4 ký tự hex cuối địa chỉ MAC Bluetooth)
  * - Service UUID: `06b40001-765e-4d79-a126-f95ef3affd61` (MTU đề nghị: 185 bytes, 0 dBm Low-Power)
  *   + `live`    (`06b40002`): READ, NOTIFY — Gói 16 bytes realtime mỗi 1 giây
- *   + `control` (`06b40003`): WRITE, WRITE_NR — Lệnh SET_TIME, SYNC_START, SYNC_ACK, SYNC_ABORT, CLEAR_LOG
- *   + `sync`    (`06b40004`): NOTIFY — Truyền batch CSV #v2 theo chunk (MTU - 8) kèm tổng byte & CRC-32 IEEE
+ *   + `control` (`06b40003`): WRITE, WRITE_NR — Lệnh 0x01..0x07 (SET_TIME, SYNC_START/ACK/ABORT, CLEAR_LOG, SET_TEMP_OFFSET, CALIBRATE_TEMP)
+ *   + `sync`    (`06b40004`): NOTIFY — Truyền batch CSV #v3 theo chunk (MTU - 8) kèm tổng byte & CRC-32 IEEE
  *   + `status`  (`06b40005`): READ, NOTIFY — Gói 19 bytes trạng thái thiết bị (notify khi đổi hoặc mỗi 5 giây)
  */
 class BleManager : public BLEServerCallbacks, public BLECharacteristicCallbacks {
@@ -75,7 +75,7 @@ public:
     }
 
     /**
-     * @brief Liên kết với StorageManager để đọc/xóa cuốn chiếu các Segment CSV #v2
+     * @brief Liên kết với StorageManager để đọc/xóa cuốn chiếu các Segment CSV #v3
      */
     void setStorageManager(StorageManager* storageMgr) {
         _storageMgr = storageMgr;
@@ -135,7 +135,7 @@ private:
     volatile bool      _cmdCalibrateTemp;
     volatile int16_t   _pendingRefTempX100;
 
-    // Trạng thái máy truyền tải Batch Sync CSV #v2
+    // Trạng thái máy truyền tải Batch Sync CSV #v3
     SyncState          _syncState;
     File               _syncFile;
     uint16_t           _syncSegId;

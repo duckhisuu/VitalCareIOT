@@ -56,10 +56,11 @@ struct CsvWindowAccumulator {
 CsvWindowAccumulator csvWindow;
 uint16_t             bleLiveSeq             = 0;
 
-// CHẾ ĐỘ DEMO (lệnh Serial "ALERT"): trong một khoảng thời gian, thiết bị báo nhịp tim và SpO2 GIẢ LẬP thay cho số đo,
-// để trình diễn chuỗi cảnh báo vòng đeo -> điện thoại -> máy chủ -> cuộc gọi. Số giả lập đi vào màn hình, gói BLE và
-// log CSV như số đo thật: chỉ dùng với hồ sơ bệnh nhân demo. demoUntilMs = 0 là đang tắt.
-unsigned long demoUntilMs = 0;
+#ifdef VC_ENABLE_DEMO_ALERT
+// CHẾ ĐỘ DEMO (chỉ bật trong bản debug `-D VC_ENABLE_DEMO_ALERT=1`, lệnh Serial "ALERT"):
+// Trong một khoảng thời gian, thiết bị phát nhịp tim và SpO2 GIẢ LẬP lên màn hình, còi và gói BLE `live`
+// để trình diễn chuỗi cảnh báo. Số giả lập KHÔNG BAO GIỜ được ghi vào CSV trên Flash (KAN-170).
+unsigned long demoUntilMs   = 0;
 int           demoHeartRate = 0;
 int           demoSpO2      = 0;
 
@@ -67,11 +68,14 @@ static bool demoAlertActive() {
     if (demoUntilMs == 0) return false;
     if (static_cast<long>(demoUntilMs - millis()) <= 0) {
         demoUntilMs = 0;
-        if (Serial) Serial.println("[DEMO] Alert demo ended: back to measured values.");
+        alertFilter.reset();
+        csvWindow.reset(millis());
+        if (Serial) Serial.println("[DEMO] Alert demo ended: back to measured values (CSV kept clean).");
         return false;
     }
     return true;
 }
+#endif
 
 unsigned long lastSampleTime           = 0;
 unsigned long lastBleLiveTime          = 0;
@@ -558,12 +562,16 @@ static void pollSerialTimeCommandNonBlocking() {
                     }
                     forceUiRefresh = true;
                 } else if (line.startsWith("ALERT") || line.startsWith("alert")) {
+#ifdef VC_ENABLE_DEMO_ALERT
                     // ALERT [spo2] [nhịp tim] [giây] -> số giả lập (mặc định 85%, 128 bpm, 90 giây); ALERT OFF để tắt
+                    // Chỉ biên dịch trong bản debug (-D VC_ENABLE_DEMO_ALERT=1) và KHÔNG ghi vào CSV Flash.
                     String arg = line.substring(5);
                     arg.trim();
                     if (arg.equalsIgnoreCase("OFF")) {
                         demoUntilMs = 0;
-                        Serial.println("[DEMO] Alert demo stopped: back to measured values.");
+                        alertFilter.reset();
+                        csvWindow.reset(millis());
+                        Serial.println("[DEMO] Alert demo stopped: back to measured values (CSV kept clean).");
                     } else {
                         int spo2 = 85, hr = 128, seconds = 90;
                         sscanf(arg.c_str(), "%d %d %d", &spo2, &hr, &seconds);
@@ -572,10 +580,14 @@ static void pollSerialTimeCommandNonBlocking() {
                         seconds       = constrain(seconds, 5, 600);
                         demoUntilMs   = millis() + static_cast<unsigned long>(seconds) * 1000UL;
                         if (demoUntilMs == 0) demoUntilMs = 1;
-                        Serial.printf("[DEMO] Alert demo ON for %d s: SpO2 %d%%, HR %d bpm (simulated, not measured).\n",
+                        csvWindow.reset(millis());
+                        Serial.printf("[DEMO] Alert demo ON for %d s: SpO2 %d%%, HR %d bpm (simulated, excluded from CSV).\n",
                                       seconds, demoSpO2, demoHeartRate);
                     }
                     forceUiRefresh = true;
+#else
+                    Serial.println("[SERIAL-CMD] ALERT disabled in release build (use env:esp32-s3-devkitc-1-debug).");
+#endif
                 } else if (line.startsWith("CAL ") || line.startsWith("cal ")) {
                     float refC = line.substring(4).toFloat();
                     bool ok = sensorManager.calibrateBodyTemp(refC);
@@ -633,26 +645,32 @@ void loop() {
     // 3. Quét nút bấm vật lý & điều phối Tự động ngủ màn hình (15s) / Deep Sleep (5 phút)
     handleNavigationControls();
 
-    // 4. Luôn duy trì kết nối & máy trạng thái truyền Segment CSV #v2 chạy nền
+    // 4. Luôn duy trì kết nối & máy trạng thái truyền Segment CSV #v3 chạy nền
     bleManager.update();
 
     // 4b. Cập nhật phát còi báo động khẩn cấp SOS (do AlertFilter điều phối 8s/15s/120s)
     audioAlarm.update(alertFilter.isSoundOn(), false);
 
     // 5. Chu kỳ thu thập sinh hiệu THÔ, tích lũy cửa sổ CSV 10s (1 Hz), bắn BLE & cập nhật UI:
-    //    - Khi màn hình bật: 500ms (2Hz mượt mà)
-    //    - Khi màn hình ngủ: 1000ms (1Hz chuẩn BLE_PROTOCOL.md)
+    //    - Luôn dùng nhịp 500ms (chống trôi pha khi ngủ; màn hình ngủ bỏ qua vẽ SPI nên không tốn pin)
     unsigned long currentMillis = millis();
-    uint32_t processInterval = displayManager.isScreenSleeping() ? 1000UL : UI_UPDATE_INTERVAL_MS;
+    uint32_t processInterval = displayManager.isScreenSleeping() ? (bleManager.isConnected() ? 250UL : 500UL) : UI_UPDATE_INTERVAL_MS;
 
     if (forceUiRefresh || (currentMillis - lastSampleTime >= processInterval)) {
-        lastSampleTime = currentMillis;
+        if (forceUiRefresh || (currentMillis - lastSampleTime >= processInterval * 2UL)) {
+            lastSampleTime = currentMillis;
+        } else {
+            lastSampleTime += processInterval;
+        }
         forceUiRefresh = false;
 
         // Lấy snapshot dữ liệu sinh tồn THÔ và thời gian địa phương
         SensorData vitalData = sensorManager.getLatestData();
+        bool isDemo = false;
+#ifdef VC_ENABLE_DEMO_ALERT
         if (demoAlertActive()) {
-            // Số giả lập cho chế độ demo ALERT: gán cả trường thô & cờ hợp lệ
+            // Số giả lập cho chế độ demo ALERT (debug only): KHÔNG ghi vào CSV Flash
+            isDemo                   = true;
             vitalData.bioValid       = true;
             vitalData.rawHeartRate   = static_cast<uint16_t>(demoHeartRate);
             vitalData.rawSpO2        = static_cast<uint8_t>(demoSpO2);
@@ -665,6 +683,7 @@ void loop() {
             vitalData.spO2           = demoSpO2;
             vitalData.confidence     = 95;
         }
+#endif
         DateTime now = sensorManager.getCurrentTime();
         bool skinWorn        = (vitalData.skinTempValid && vitalData.bodyTemp.state != BodyTempState::NotWorn);
         bool patientDetected = (vitalData.fingerDetected || skinWorn);
@@ -687,37 +706,42 @@ void loop() {
         }
 
         // --- A. TÍCH LŨY CỬA SỐ TRUNG BÌNH 10 GIÂY (LẤY MẪU 1 Hz GIỐNG LogService STICKS3) ---
-        if (ews.level == AlertLevel::CRITICAL) {
-            csvWindow.hadAlert = true;
-        }
-        if (currentMillis - csvWindow.lastSampleMs >= CSV_SAMPLE_INTERVAL_MS) {
-            csvWindow.lastSampleMs = currentMillis;
+        // Bỏ qua hoàn toàn khi isDemo == true để không bao giờ ghi số giả lập vào CSV trên Flash.
+        if (!isDemo) {
+            if (ews.level == AlertLevel::CRITICAL) {
+                csvWindow.hadAlert = true;
+            }
+            if (currentMillis - csvWindow.lastSampleMs >= CSV_SAMPLE_INTERVAL_MS) {
+                csvWindow.lastSampleMs = (currentMillis - csvWindow.lastSampleMs >= CSV_SAMPLE_INTERVAL_MS * 2UL)
+                                             ? currentMillis
+                                             : (csvWindow.lastSampleMs + CSV_SAMPLE_INTERVAL_MS);
 
-            if (vitalData.skinTempValid) {
-                csvWindow.skinSum += vitalData.rawSkinTemp;
-                csvWindow.skinCount++;
-            }
-            if (vitalData.heartRateValid) {
-                csvWindow.hrSum   += static_cast<uint32_t>(vitalData.rawHeartRate);
-                csvWindow.confSum += static_cast<uint32_t>(vitalData.rawConfidence);
-                csvWindow.hrCount++;
-            }
-            if (vitalData.spo2Valid) {
-                csvWindow.spo2Sum += static_cast<uint32_t>(vitalData.rawSpO2);
-                csvWindow.spo2Count++;
-            }
-            if (ews.score > csvWindow.maxEwsScore) {
-                csvWindow.maxEwsScore = static_cast<uint8_t>(ews.score);
-            }
-            if (static_cast<uint8_t>(ews.level) > csvWindow.maxAlertLevel) {
-                csvWindow.maxAlertLevel = static_cast<uint8_t>(ews.level);
+                if (vitalData.skinTempValid) {
+                    csvWindow.skinSum += vitalData.rawSkinTemp;
+                    csvWindow.skinCount++;
+                }
+                if (vitalData.heartRateValid) {
+                    csvWindow.hrSum   += static_cast<uint32_t>(vitalData.rawHeartRate);
+                    csvWindow.confSum += static_cast<uint32_t>(vitalData.rawConfidence);
+                    csvWindow.hrCount++;
+                }
+                if (vitalData.spo2Valid) {
+                    csvWindow.spo2Sum += static_cast<uint32_t>(vitalData.rawSpO2);
+                    csvWindow.spo2Count++;
+                }
+                if (ews.score > csvWindow.maxEwsScore) {
+                    csvWindow.maxEwsScore = static_cast<uint8_t>(ews.score);
+                }
+                if (static_cast<uint8_t>(ews.level) > csvWindow.maxAlertLevel) {
+                    csvWindow.maxAlertLevel = static_cast<uint8_t>(ews.level);
+                }
             }
         }
 
         // Chốt sổ mỗi 10 giây (CSV_WINDOW_INTERVAL_MS = 10000ms) -> CSV #v3
         if (currentMillis - csvWindow.windowStartMs >= CSV_WINDOW_INTERVAL_MS) {
-            // Lưu khi có nhịp tim hợp lệ HOẶC đang đeo ấm da >= 30°C (bỏ qua khi để không trên bàn)
-            if (csvWindow.hrCount > 0 || skinWorn) {
+            // Lưu khi không phải chế độ demo và có nhịp tim hợp lệ HOẶC đang đeo ấm da >= 30°C
+            if (!isDemo && (csvWindow.hrCount > 0 || skinWorn)) {
                 CsvRecord rec{};
                 rec.ts = sensorManager.getRecordTimestamp();
 
@@ -761,7 +785,10 @@ void loop() {
                     historyCacheDirty = true;
                 }
             }
-            csvWindow.reset(currentMillis);
+            unsigned long nextWinStart = (currentMillis - csvWindow.windowStartMs >= CSV_WINDOW_INTERVAL_MS * 2UL)
+                                             ? currentMillis
+                                             : (csvWindow.windowStartMs + CSV_WINDOW_INTERVAL_MS);
+            csvWindow.reset(nextWinStart);
         }
 
         // Nếu người dùng vừa tháo thiết bị khỏi cổ tay -> Đẩy ngay bộ đệm RAM xuống Flash để bảo toàn phiên đo
@@ -777,9 +804,14 @@ void loop() {
 
         displayManager.setBleStatus(bleConn, bleManager.isSyncing());
 
-        // Gửi gói `live` 16 bytes mỗi 1 giây (hoặc ngay khi vừa kết nối / vừa tháo tay)
-        if (justConnected || justDetached || (currentMillis - lastBleLiveTime >= BLE_LIVE_INTERVAL_MS)) {
-            lastBleLiveTime = currentMillis;
+        // Gửi gói `live` 16 bytes đúng nhịp 1.00 Hz (bù pha chống trôi để đạt 60 ± 1 gói/phút theo ST-DEV-010)
+        bool liveDue = (currentMillis - lastBleLiveTime >= BLE_LIVE_INTERVAL_MS);
+        if (justConnected || justDetached || liveDue) {
+            if (justConnected || justDetached || (currentMillis - lastBleLiveTime >= BLE_LIVE_INTERVAL_MS * 2UL)) {
+                lastBleLiveTime = currentMillis;
+            } else {
+                lastBleLiveTime += BLE_LIVE_INTERVAL_MS;
+            }
             BleLivePacket livePkt = buildBleLivePacket(vitalData, ews, bleLiveSeq++);
             bleManager.sendLivePacket(livePkt);
         }
@@ -835,7 +867,7 @@ void loop() {
     }
 
     // Nhịp nghỉ thích ứng:
-    // - 8ms khi đang truyền Batch Sync CSV #v2 (~18 KB/s qua MTU 185, xong 1 segment 16KB dưới 1 giây)
+    // - 8ms khi đang truyền Batch Sync CSV #v3 (~18 KB/s qua MTU 185, xong 1 segment 16KB dưới 1 giây)
     // - 50ms khi màn hình ngủ (CPU ở trạng thái WAITI >98% thời gian)
     // - 20ms khi màn hình sáng (mượt cảm ứng vuốt/chạm)
     uint32_t loopDelay = bleManager.isSyncing()            ? 8UL :

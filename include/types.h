@@ -124,10 +124,10 @@ static_assert(sizeof(VitalPacket) == 10, "VitalPacket must be 10 bytes packed!")
 // Mục 3.5: Bit flags của gói `live` và bản ghi CSV
 namespace BleSampleFlags {
     constexpr uint8_t TIME_INVALID = 0x01; // Giờ chưa được chỉnh (ts trong CSV là giây từ lúc boot)
-    constexpr uint8_t TEMP_INVALID = 0x02; // Không có nhiệt độ hợp lệ
+    constexpr uint8_t TEMP_INVALID = 0x02; // Lỗi đọc cảm biến nhiệt MAX30205 (không dùng cho trường hợp chưa đeo)
     constexpr uint8_t BIO_INVALID  = 0x04; // Nhịp tim không hợp lệ (không tiếp xúc hoặc độ tin cậy thấp)
-    constexpr uint8_t LOOSE        = 0x08; // Cảnh báo tiếp xúc lỏng / đang dò mạch
-    constexpr uint8_t ALERT        = 0x10; // Cảnh báo vượt ngưỡng lâm sàng (EWS >= 1)
+    constexpr uint8_t LOOSE        = 0x08; // Không đeo / đeo lỏng (nhiệt độ da < 30.0°C — MIN_WORN_SKIN_C)
+    constexpr uint8_t ALERT        = 0x10; // Thiết bị đang báo động mức CRITICAL (đã qua bộ lọc thời gian AlertFilter)
     constexpr uint8_t SPO2_INVALID = 0x20; // SpO2 chưa tính xong (spo2 == 0) hoặc nhịp tim không hợp lệ
     constexpr uint8_t TEMP_UNSTABLE     = 0x40; // Chưa có nhiệt độ cơ thể (không đeo / chưa đủ ấm): bodyTemperatureX100 không dùng được
     constexpr uint8_t TEMP_UNCALIBRATED = 0x80; // Nhiệt độ cơ thể ước tính bằng độ lệch mặc định, chưa hiệu chuẩn theo nhiệt kế
@@ -179,7 +179,7 @@ struct BleLivePacket {
 
 // Mục 3.2: Gói `status` — Đúng 19 bytes (Little-Endian)
 struct BleStatusPacket {
-    uint8_t  protocolVersion;  // Offset 0 : Hiện là 1
+    uint8_t  protocolVersion;  // Offset 0 : Phiên bản giao thức (hiện là 2 — BLE Protocol v2)
     uint8_t  flags;            // Offset 1 : BleStatusFlags bitmask
     uint8_t  battery;          // Offset 2 : Dung lượng pin (%)
     uint32_t epochUtc;         // Offset 3 : Giờ UTC hiện tại của thiết bị (0 nếu chưa chỉnh)
@@ -201,7 +201,7 @@ static_assert(sizeof(BleLivePacket)   == 16, "BleLivePacket must be exactly 16 b
 static_assert(sizeof(BleStatusPacket) == 19, "BleStatusPacket must be exactly 19 bytes per BLE_PROTOCOL.md!");
 static_assert(sizeof(BleSyncHeader)   == 5,  "BleSyncHeader must be exactly 5 bytes per BLE_PROTOCOL.md!");
 
-// Bản ghi cửa sổ trung bình 10 giây (phục vụ đệm RAM 60s & xuất dòng CSV #v2)
+// Bản ghi cửa sổ trung bình 10 giây (phục vụ đệm RAM 60s & xuất dòng CSV #v3)
 struct CsvRecord {
     uint32_t ts       = 0; // Epoch UTC (giây) ở cuối cửa sổ 10s (hoặc uptime giây nếu TIME_INVALID)
     int16_t  t100     = 0; // Nhiệt độ DA trung bình × 100 (0 nếu TEMP_INVALID)

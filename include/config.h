@@ -200,7 +200,7 @@ constexpr uint8_t     BLE_PROTOCOL_VERSION   = 2;           // Giao thức BLE v
 constexpr uint16_t    BLE_TARGET_MTU         = 185;         // MTU đề nghị theo BLE_PROTOCOL.md (185 bytes)
 constexpr const char* BLE_SERVICE_UUID       = "06b40001-765e-4d79-a126-f95ef3affd61";
 constexpr const char* BLE_CHAR_LIVE_UUID     = "06b40002-765e-4d79-a126-f95ef3affd61"; // READ, NOTIFY (16 bytes, 1Hz)
-constexpr const char* BLE_CHAR_CTRL_UUID     = "06b40003-765e-4d79-a126-f95ef3affd61"; // WRITE, WRITE_NR (SET_TIME, SYNC_START/ACK/ABORT, CLEAR_LOG)
+constexpr const char* BLE_CHAR_CTRL_UUID     = "06b40003-765e-4d79-a126-f95ef3affd61"; // WRITE, WRITE_NR (0x01..0x07: SET_TIME, SYNC_*, CLEAR_LOG, SET_TEMP_OFFSET, CALIBRATE_TEMP)
 constexpr const char* BLE_CHAR_SYNC_UUID     = "06b40004-765e-4d79-a126-f95ef3affd61"; // NOTIFY (Batch CSV chunks + CRC32)
 constexpr const char* BLE_CHAR_STATUS_UUID   = "06b40005-765e-4d79-a126-f95ef3affd61"; // READ, NOTIFY (19 bytes device telemetry)
 

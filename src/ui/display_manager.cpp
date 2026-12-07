@@ -749,7 +749,7 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
                 tempStatus = "Da (đang đo)";
                 break;
             case BodyTempState::NotWorn:
-                tempStatus = "Chưa đeo";
+                tempStatus = "NOT WORN";
                 break;
             case BodyTempState::Unavailable:
             default:
@@ -1176,7 +1176,7 @@ void DisplayManager::updateSystemOfflineScreen(const DateTime& now, const Sensor
         _tft.drawString(freeBuf, 174, 93);
     }
 
-    // Card 3: HÀNG ĐỢI OFFLINE (Segment CSV #v2 chuẩn BLE_PROTOCOL.md)
+    // Card 3: HÀNG ĐỢI OFFLINE (Segment CSV #v3 chuẩn BLE_PROTOCOL.md v2)
     if (initialDraw ||
         stats.totalRecords    != _cache.lastTotalRecords ||
         stats.pendingSegments != _cache.lastPendingSegments ||
@@ -1209,7 +1209,7 @@ void DisplayManager::updateSystemOfflineScreen(const DateTime& now, const Sensor
         const char* syncStatus = (_bleConnected && _bleRealtime) ? "Đang đồng bộ BLE..." :
                                  (stats.pendingSegments == 0)    ? "Đã đồng bộ hết" :
                                  _bleConnected                   ? "Sẵn sàng Sync BLE" :
-                                                                   "Lưu đệm CSV #v2";
+                                                                   "Lưu đệm CSV #v3";
         _tft.drawString(syncStatus, 16, 188);
     }
 
