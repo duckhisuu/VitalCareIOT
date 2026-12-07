@@ -61,6 +61,20 @@ public:
     }
 
     /**
+     * @brief Đăng ký callback lệnh `SET_TEMP_OFFSET` (0x06): i16 offsetX100 (-32768 = về mặc định)
+     */
+    void setTempOffsetCallback(std::function<void(int16_t offsetX100)> callback) {
+        _tempOffsetCallback = callback;
+    }
+
+    /**
+     * @brief Đăng ký callback lệnh `CALIBRATE_TEMP` (0x07): i16 refX100 (nhiệt kế miệng)
+     */
+    void setTempCalibrateCallback(std::function<void(int16_t referenceX100)> callback) {
+        _tempCalibrateCallback = callback;
+    }
+
+    /**
      * @brief Liên kết với StorageManager để đọc/xóa cuốn chiếu các Segment CSV #v2
      */
     void setStorageManager(StorageManager* storageMgr) {
@@ -116,6 +130,10 @@ private:
     volatile uint16_t  _ackedSegmentId;
     volatile bool      _cmdSyncAbort;
     volatile bool      _cmdClearLog;
+    volatile bool      _cmdSetTempOffset;
+    volatile int16_t   _pendingTempOffsetX100;
+    volatile bool      _cmdCalibrateTemp;
+    volatile int16_t   _pendingRefTempX100;
 
     // Trạng thái máy truyền tải Batch Sync CSV #v2
     SyncState          _syncState;
@@ -134,4 +152,6 @@ private:
 
     StorageManager* _storageMgr;
     std::function<void(uint32_t, int16_t)> _timeSyncCallback;
+    std::function<void(int16_t)>           _tempOffsetCallback;
+    std::function<void(int16_t)>           _tempCalibrateCallback;
 };

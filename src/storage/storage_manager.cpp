@@ -97,8 +97,11 @@ void StorageManager::loadRecentFromSegmentFile(const String& path) {
             rec.spo2     = static_cast<uint8_t>(spo2);
             rec.conf     = static_cast<uint8_t>(conf);
             rec.flags    = static_cast<uint8_t>(flags);
-            float coreT  = tb100 > 0 ? (tb100 / 100.0f) : 0.0f;
-            EWSResult ews = EWSEngine::evaluate(static_cast<int>(hr), static_cast<int>(spo2), coreT, hr > 0);
+            bool tempStable = ((flags & BleSampleFlags::TEMP_UNSTABLE) == 0 && tb100 > 0);
+            bool tempCal    = ((flags & BleSampleFlags::TEMP_UNCALIBRATED) == 0);
+            float coreT     = tempStable ? (tb100 / 100.0f) : 0.0f;
+            bool hrValid    = ((flags & BleSampleFlags::BIO_INVALID) == 0 && hr > 0);
+            EWSResult ews   = EWSEngine::evaluate(static_cast<int>(hr), static_cast<int>(spo2), coreT, hrValid, tempCal);
             rec.ewsScore   = static_cast<uint8_t>(constrain(ews.score, 0, 255));
             rec.alertLevel = static_cast<uint8_t>(ews.level);
             pushToUiRing(rec, DEFAULT_TZ_MINUTES);
@@ -415,8 +418,8 @@ StorageStats StorageManager::getStats() {
                             ((_ramCount > 0 && _activeSegmentBytes == 0) ? static_cast<uint32_t>(strlen(CSV_V2_HEADER)) : 0);
     stats.totalRecords    = std::max<size_t>(diskRecords + _ramCount, _uiRingCount);
 
-    // Ước tính số ngày lưu trữ (cửa sổ 10s = 8640 mẫu/ngày * ~27 bytes = ~233 KB/ngày nếu đeo 24/24)
-    constexpr float BYTES_PER_DAY_24H = (86400.0f / 10.0f) * 27.0f;
+    // Ước tính số ngày lưu trữ (cửa sổ 10s = 8640 mẫu/ngày * ~34 bytes #v3 = ~294 KB/ngày nếu đeo 24/24)
+    constexpr float BYTES_PER_DAY_24H = (86400.0f / 10.0f) * 34.0f;
     stats.estDaysRemaining = (stats.freeBytes > 0) ? (static_cast<float>(stats.freeBytes) / BYTES_PER_DAY_24H) : 0.0f;
 
     _cachedStats = stats;

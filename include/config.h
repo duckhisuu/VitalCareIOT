@@ -39,28 +39,40 @@ constexpr int16_t  SCREEN_WIDTH             = 320;
 constexpr int16_t  SCREEN_HEIGHT            = 240;
 
 // =============================================================================
-// 3. THÔNG SỐ CẢM BIẾN & THUẬT TOÁN LÂM SÀNG
+// 3. THÔNG SỐ CẢM BIẾN & THUẬT TOÁN (DỮ LIỆU THÔ — ĐỒNG BỘ STICKS3)
 // =============================================================================
-// Cảm biến thân nhiệt y tế MAX30205
-constexpr float    TEMP_OFFSET_C             = 5.4f;   // Độ chênh nhiệt độ bề mặt da cổ tay sang thân nhiệt lõi (Core Temp)
-constexpr float    SKIN_DETECT_THRESHOLD_C   = 29.5f;  // Ngưỡng nhiệt phát hiện tiếp xúc da (°C) khi có tín hiệu quang học
-constexpr float    SKIN_DIRECT_DETECT_C      = 31.0f;  // Ngưỡng nhiệt phát hiện tiếp xúc da độc lập (°C, cao hơn nền PCB ~28-29°C)
-constexpr float    SKIN_RELEASE_HYSTERESIS_C = 0.4f;   // Độ trễ nhả tiếp xúc da (°C) chống nhấp nháy
-constexpr float    TEMP_EMA_ALPHA            = 0.35f;  // Hệ số lọc EMA phản hồi nhiệt nhanh (~2x)
+// Cảm biến nhiệt độ da MAX30205 (đọc thô raw / 256.0f, KHÔNG lọc EMA)
+// & Mô hình ước tính nhiệt độ cơ thể (tương đương nhiệt kế miệng, giống StickS3)
+constexpr float    TEMP_MIN_WORN_SKIN_C        = 30.0f;  // Da < 30.0°C -> chưa đeo / đeo lỏng (cờ LOOSE)
+constexpr float    SKIN_DETECT_THRESHOLD_C     = TEMP_MIN_WORN_SKIN_C; // Alias tương thích UI
+constexpr uint32_t TEMP_POLL_INTERVAL_MS       = 1000;   // Đọc MAX30205 mỗi 1 giây (1 Hz)
+constexpr uint32_t TEMP_SAMPLE_INTERVAL_MS     = 10000;  // Lấy mẫu da vào cửa sổ cân bằng mỗi 10 giây
+constexpr uint32_t TEMP_STABLE_WINDOW_MS       = 180000; // Cửa sổ hồi quy cân bằng nhiệt 3 phút
+constexpr uint32_t TEMP_AVERAGE_WINDOW_MS      = 60000;  // Trung bình da 1 phút gần nhất
+constexpr uint32_t TEMP_FIRST_ESTIMATE_MS      = 60000;  // Sau 1 phút đeo bắt đầu có ước tính tạm thời
+constexpr float    TEMP_MAX_STABLE_RATE        = 0.05f;  // Cân bằng khi |độ dốc 3 phút| <= 0.05 °C/phút
+constexpr float    TEMP_WARMUP_TAU_MIN         = 6.0f;   // Hằng số thời gian làm ấm dạng mũ (6 phút)
+constexpr float    TEMP_MAX_WARMUP_CORR_C      = 2.5f;   // Giới hạn bù dự đoán làm ấm [0..2.5 °C]
+constexpr float    TEMP_DEFAULT_OFFSET_C       = 2.2f;   // Độ lệch mặc định (miệng - cổ tay) khi chưa hiệu chuẩn
+constexpr float    TEMP_MIN_OFFSET_C           = 0.0f;   // Biên dưới độ lệch hiệu chuẩn (°C)
+constexpr float    TEMP_MAX_OFFSET_C           = 8.0f;   // Biên trên độ lệch hiệu chuẩn (°C)
 
-// Cảm biến quang học MAX32664A + MAX30101 (SparkFun SEN-15219) - Cấu hình chuyên biệt CỔ TAY (Wrist Profile)
-constexpr int8_t   BIO_RESET_PIN            = -1;
-constexpr int8_t   BIO_MFIO_PIN             = -1;
-constexpr uint8_t  BIO_MIN_CONFIDENCE       = 20;     // Ngưỡng tin cậy 20% (lọc nhiễu xung mạch yếu ở cổ tay)
-constexpr uint8_t  BIO_VALID_STATUS         = 2;      // Status >= 1 hoặc 2: Phát hiện bề mặt mô da cổ tay
-constexpr int      BIO_MIN_VALID_HR         = 35;     // Nhịp tim tối thiểu hợp lệ (bpm)
-constexpr int      BIO_MIN_RAW_SPO2         = 70;     // SpO2 thô tối thiểu hợp lệ (%) (loại bỏ nhiễu khởi động gây EWS=3 giả)
-constexpr int      BIO_MIN_VALID_SPO2       = 70;     // SpO2 tối thiểu hợp lệ hiển thị (%)
-constexpr int      BIO_MAX_VALID_SPO2       = 100;    // SpO2 tối đa (%)
-constexpr float    WRIST_HR_CALIBRATION_COEFF = 0.88f; // Hệ số hiệu chuẩn nhịp tim cổ tay (triệt tiêu sóng dicrotic dội, đưa 7x về chuẩn 6x)
-constexpr uint32_t OPTICAL_TIMEOUT_MS       = 1500;   // Timeout ngắt tín hiệu quang học cực nhanh (1.5 giây khi bỏ tay ra là dừng ngay)
-constexpr uint32_t SPO2_HOLD_TIMEOUT_MS     = 25000;  // Timeout giữ mẫu SpO2 ổn định (25 giây) khi đang đeo trên cổ tay
-constexpr uint32_t BIO_POLL_INTERVAL_MS     = 100;    // Chu kỳ đọc & xả FIFO Bio Hub 100ms (10Hz) chống dồn FIFO
+// Cảm biến quang học MAX32664 + MAX30101 (SparkFun SEN-15219) — DỮ LIỆU THÔ MODE_ONE
+// Không nhân hệ số, không bù SpO2, không lọc EMA/trung vị, không giữ mẫu giả
+constexpr int8_t   BIO_RESET_PIN               = -1;     // Board ES3C28P không nối chân RST rời
+constexpr int8_t   BIO_MFIO_PIN                = -1;     // Board ES3C28P không nối chân MFIO rời
+constexpr uint8_t  BIO_MIN_CONFIDENCE          = 50;     // Ngưỡng tin cậy nhịp tim chuẩn chung (giống StickS3)
+constexpr uint8_t  BIO_VALID_STATUS            = 3;      // Status == 3: phát hiện tiếp xúc ngón/da hợp lệ
+constexpr uint32_t BIO_POLL_INTERVAL_MS        = 250;    // Chu kỳ đọc SEN-15219: 250 ms (4 Hz, giống StickS3)
+
+// Bộ lọc thời gian cảnh báo sớm (dựa trên NEWS2 — 3 chỉ số, giống AlertService StickS3)
+constexpr uint32_t ALERT_CONFIRM_MS            = 8000;   // CRITICAL phải kéo dài 8 s mới hú còi
+constexpr uint32_t ALERT_UNCAL_TEMP_CONFIRM_MS = 300000; // CRITICAL chỉ do nhiệt độ chưa hiệu chuẩn: chờ 5 phút
+constexpr uint32_t ALERT_CLEAR_MS              = 15000;  // Chỉ số hợp lệ không CRITICAL đủ 15 s mới thoát báo động
+constexpr uint32_t ALERT_SILENCE_MS            = 120000; // Chạm màn hình im còi 120 s (kêu lại nếu nặng hơn hoặc hết giờ)
+constexpr uint8_t  ALERT_EXTREME_SPO2          = 85;     // SpO2 <= 85% -> báo ngay không chờ 8 s
+constexpr uint16_t ALERT_EXTREME_LOW_HR        = 35;     // HR < 35 bpm -> báo ngay không chờ 8 s
+constexpr uint16_t ALERT_EXTREME_HIGH_HR       = 160;    // HR > 160 bpm -> báo ngay không chờ 8 s
 
 // =============================================================================
 // 4. CHU KỲ HOẠT ĐỘNG HỆ THỐNG, TIẾT KIỆM PIN & MÚI GIỜ (POWER & TIMING)
@@ -95,13 +107,14 @@ constexpr uint32_t SWIPE_MAX_TIME_MS        = 800;    // Thời gian vuốt tố
 
 
 // =============================================================================
-// 7. CẤU HÌNH LƯU TRỮ SEGMENT CSV #v2 & ĐỆM RAM 60s (BLE_PROTOCOL.md)
+// 7. CẤU HÌNH LƯU TRỮ SEGMENT CSV #v3 & ĐỆM RAM 60s (BLE_PROTOCOL.md v2)
 // =============================================================================
-constexpr const char* STORAGE_SEG_DIR       = "/segs";   // Thư mục chứa các segment CSV #v2 chờ đồng bộ
+constexpr const char* STORAGE_SEG_DIR       = "/segs";   // Thư mục chứa các segment CSV #v3 chờ đồng bộ
 constexpr const char* STORAGE_LEGACY_DIR    = "/vitals"; // Thư mục cũ (tự dọn khi clearAllData)
+constexpr uint32_t CSV_SAMPLE_INTERVAL_MS   = 1000;      // Lấy mẫu vào cửa sổ trung bình mỗi 1 giây (1 Hz)
 constexpr uint32_t CSV_WINDOW_INTERVAL_MS   = 10000;     // Cửa sổ lấy trung bình 10 giây/bản ghi theo BLE_PROTOCOL.md
 constexpr uint8_t  CSV_RAM_FLUSH_ROWS       = 6;         // Đệm RAM 6 dòng (= 60 giây) mới mở Flash ghi 1 lần (tiết kiệm điện Flash 12x)
-constexpr size_t   CSV_SEGMENT_MAX_BYTES    = 16000;     // Tối đa ~16 KB / segment (~600 bản ghi = 1.7 giờ đo theo BLE_PROTOCOL.md)
+constexpr size_t   CSV_SEGMENT_MAX_BYTES    = 16384;     // Tối đa 16 KiB / segment (~480 bản ghi #v3 ≈ 80 phút đo)
 constexpr float    STORAGE_PURGE_THRESHOLD  = 85.0f;     // Ngưỡng % bộ nhớ đầy kích hoạt xóa segment cũ nhất (bật cờ LOG_OVERFLOW)
 
 // =============================================================================
@@ -183,7 +196,7 @@ namespace MedicalColors {
 // =============================================================================
 constexpr const char* BLE_DEVICE_PREFIX      = "VitalCare"; // Tên quảng bá động: VitalCare-XXXX (4 hex cuối MAC)
 constexpr const char* BLE_FIXED_DEVICE_NAME  = "";             // Rỗng: tên tự sinh VitalCare-XXXX theo MAC Bluetooth; điền tên (vd "VC-DEMO-BN01") để cố định
-constexpr uint8_t     BLE_PROTOCOL_VERSION   = 1;           // Phiên bản giao thức = 1
+constexpr uint8_t     BLE_PROTOCOL_VERSION   = 2;           // Giao thức BLE v2 (live mang skin+body temp, hỗ trợ 0x06/0x07, CSV #v3)
 constexpr uint16_t    BLE_TARGET_MTU         = 185;         // MTU đề nghị theo BLE_PROTOCOL.md (185 bytes)
 constexpr const char* BLE_SERVICE_UUID       = "06b40001-765e-4d79-a126-f95ef3affd61";
 constexpr const char* BLE_CHAR_LIVE_UUID     = "06b40002-765e-4d79-a126-f95ef3affd61"; // READ, NOTIFY (16 bytes, 1Hz)

@@ -22,27 +22,78 @@ struct BatteryInfo {
 };
 
 // =============================================================================
-// CẤU TRÚC DỮ LIỆU CẢM BIẾN NỘI BỘ
+// TRẠNG THÁI ƯỚC TÍNH NHIỆT ĐỘ CƠ THỂ TỪ DA CỔ TAY (ĐỒNG BỘ STICKS3)
 // =============================================================================
-struct SensorData {
-    uint32_t timestamp = 0;       // Local Unix timestamp phục vụ hiển thị
-    int heartRate = 0;            // Nhịp tim (bpm, 0 nếu mất tiếp xúc)
-    int spO2 = 0;                 // Nồng độ oxy trong máu đã hiệu chuẩn (% SpO2, 0 nếu mất tiếp xúc)
-    int rawSpO2 = 0;              // Nồng độ oxy thô đo trực tiếp từ MAX32664 (%)
-    int confidence = 0;           // Độ tin cậy thuật toán từ MAX32664 (%)
-    float rawSkinTemp = 0.0f;     // Thân nhiệt da đo trực tiếp từ MAX30205 (°C)
-    float coreTemp = 0.0f;        // Thân nhiệt lõi sau bộ lọc EMA + bù nhiệt (°C)
-    bool fingerDetected = false;  // Cờ báo ngón tay/cổ tay đang tiếp xúc bề mặt cảm biến
-    bool tempValid = false;       // Cờ báo thân nhiệt hợp lệ
-    BatteryInfo battery;          // Trạng thái điện áp & pin LiPo
+enum class BodyTempState : uint8_t {
+    Unavailable = 0, // Không đọc được MAX30205
+    NotWorn     = 1, // Nhiệt độ da < 30.0°C (không đeo / đeo lỏng)
+    Measuring   = 2, // Vừa đeo < 1 phút: chưa có ước tính thân nhiệt cơ thể
+    Stabilizing = 3, // Đã đủ 1 phút, chưa cân bằng: số tạm thời (cờ TEMP_UNSTABLE)
+    Stable      = 4  // Đã cân bằng nhiệt (|độ dốc 3 phút| <= 0.05 °C/phút)
+};
+
+struct BodyTempInfo {
+    BodyTempState state      = BodyTempState::Unavailable;
+    float         skinC      = 0.0f;  // Nhiệt độ da thô mới nhất (°C)
+    float         bodyC      = 0.0f;  // Nhiệt độ cơ thể ước tính (°C) khi Stabilizing/Stable
+    float         offsetC    = 2.2f;  // Độ lệch (miệng - cổ tay), mặc định 2.2°C
+    bool          calibrated = false; // true nếu đã hiệu chuẩn cá nhân & lưu NVS
+
+    bool stable() const { return state == BodyTempState::Stable; }
+    bool hasEstimate() const {
+        return (state == BodyTempState::Stabilizing || state == BodyTempState::Stable) && bodyC > 0.0f;
+    }
 };
 
 // =============================================================================
-// CẤU TRÚC KẾT QUẢ ĐÁNH GIÁ ĐIỂM CẢNH BÁO SỚM NEWS2 (ROYAL COLLEGE OF PHYSICIANS)
+// CẤU TRÚC DỮ LIỆU CẢM BIẾN NỘI BỘ (GIỮ NGUYÊN SỐ THÔ TỪ CẢM BIẾN)
+// =============================================================================
+struct SensorData {
+    uint32_t timestamp = 0;       // Local Unix timestamp phục vụ hiển thị
+
+    // Số liệu THÔ nguyên bản từ MAX32664 (SEN-15219, không lọc / không nhân / không bù)
+    bool     bioValid        = false; // Đã đọc thành công mẫu từ SEN-15219
+    uint16_t rawHeartRate    = 0;     // Nhịp tim thô từ chip (bpm)
+    uint8_t  rawSpO2         = 0;     // SpO2 thô từ chip (%)
+    uint8_t  rawConfidence   = 0;     // Độ tin cậy nhịp tim thô từ chip (0-100%)
+    uint8_t  fingerStatus    = 0;     // 0=không vật, 1=đang dò, 2=vật khác, 3=ngón tay/tiếp xúc tốt
+
+    // Kết quả đánh giá chất lượng mẫu dùng chung (evaluateBioSample — giống StickS3)
+    bool     fingerDetected  = false; // bioValid && fingerStatus == 3
+    bool     heartRateValid  = false; // fingerDetected && rawHeartRate > 0 && rawConfidence >= 50
+    bool     spo2Valid       = false; // heartRateValid && rawSpO2 > 0 && rawSpO2 <= 100
+
+    // Giá trị hiển thị (bằng đúng giá trị THÔ khi hợp lệ, 0 nếu không hợp lệ)
+    int      heartRate       = 0;
+    int      spO2            = 0;
+    int      confidence      = 0;
+
+    // Nhiệt độ da THÔ từ MAX30205 (raw / 256.0f, KHÔNG EMA) & ước tính nhiệt độ cơ thể
+    bool         skinTempValid = false; // Đọc MAX30205 thành công
+    float        rawSkinTemp   = 0.0f;  // Nhiệt độ da thô (°C)
+    float        coreTemp      = 0.0f;  // Nhiệt độ cơ thể ước tính (°C, 0 nếu chưa có)
+    bool         tempValid     = false; // true khi bodyTemp.hasEstimate()
+    BodyTempInfo bodyTemp;              // Trạng thái chi tiết bộ ước tính (Measuring/Stabilizing/Stable)
+
+    BatteryInfo battery;                // Trạng thái điện áp & pin LiPo
+};
+
+// =============================================================================
+// KẾT QUẢ ĐIỂM CẢNH BÁO SỚM DỰA TRÊN NEWS2 (3/6 CHỈ SỐ, TỐI ĐA 9 ĐIỂM)
 // =============================================================================
 struct EWSResult {
-    int score = 0;                      // Tổng điểm cảnh báo sớm NEWS2 (0 - 8 với 3 thông số)
-    bool hasRedScore = false;           // true nếu có ít nhất 1 chỉ số đơn lẻ đạt 3 điểm (Red Score)
+    int score = 0;                      // Tổng điểm cảnh báo sớm (0 - 9 với 3 chỉ số)
+    bool hasRedScore = false;           // true nếu có ít nhất 1 chỉ số đơn lẻ đạt 3 điểm
+    bool criticalWithoutTemp = false;   // true nếu CRITICAL chỉ tính riêng HR/SpO2
+    bool extreme = false;               // true nếu SpO2 <= 85%, HR < 35 hoặc HR > 160 (báo ngay)
+    bool hrScored = false;              // HR > 0 điểm trong lần đánh giá này
+    bool spo2Scored = false;            // SpO2 > 0 điểm trong lần đánh giá này
+    bool tempScored = false;            // Nhiệt độ > 0 điểm trong lần đánh giá này
+    bool tempCalibrated = false;        // Nhiệt độ tham gia chấm điểm đã hiệu chuẩn chưa
+    bool signalLost = false;            // Đang giữ CRITICAL nhưng mất tín hiệu chỉ số gây cảnh báo
+    bool soundOn = false;               // Trạng thái bật/tắt còi sau bộ lọc thời gian
+    bool silenced = false;              // Đang tạm dừng còi (120 s)
+    uint32_t silenceRemainingMs = 0;    // Thời gian im còi còn lại (ms)
     AlertLevel level = AlertLevel::NO_PATIENT;
     const char* statusTitle = "";       // Tiêu đề trạng thái hiển thị
     const char* statusDesc = "";        // Diễn giải lâm sàng chi tiết
@@ -84,19 +135,22 @@ namespace BleSampleFlags {
 
 // Mục 3.2: Bit flags của gói `status` (19 bytes)
 namespace BleStatusFlags {
-    constexpr uint8_t RTC_VALID    = 0x01; // Đồng hồ thiết bị đã được chỉnh chuẩn UTC
-    constexpr uint8_t SEN_READY    = 0x02; // Phần cứng cảm biến y tế sẵn sàng
-    constexpr uint8_t SYNCING      = 0x04; // Đang truyền dữ liệu đồng bộ batch
-    constexpr uint8_t LOG_OVERFLOW = 0x08; // Bộ nhớ từng bị đầy và đã xóa FIFO segment cũ nhất
+    constexpr uint8_t RTC_VALID       = 0x01; // Đồng hồ thiết bị đã được chỉnh chuẩn UTC
+    constexpr uint8_t SEN_READY       = 0x02; // Cảm biến SEN-15219 sẵn sàng
+    constexpr uint8_t SYNCING         = 0x04; // Đang truyền dữ liệu đồng bộ batch
+    constexpr uint8_t LOG_OVERFLOW    = 0x08; // Bộ nhớ từng bị đầy và đã xóa FIFO segment cũ nhất
+    constexpr uint8_t TEMP_CALIBRATED = 0x10; // Độ lệch nhiệt độ đã được hiệu chuẩn cá nhân
 }
 
-// Mục 3.3: Opcode lệnh điều khiển trên Characteristic `control`
+// Mục 3.3: Opcode lệnh điều khiển trên Characteristic `control` (BLE Protocol v2)
 enum class BleCtrlOpcode : uint8_t {
-    SET_TIME   = 0x01, // [0x01][u32 epochUtc][i16 tzMinutes] (7 bytes)
-    SYNC_START = 0x02, // [0x02] (1 byte)
-    SYNC_ACK   = 0x03, // [0x03][u16 segmentId] (3 bytes)
-    SYNC_ABORT = 0x04, // [0x04] (1 byte)
-    CLEAR_LOG  = 0x05  // [0x05] (1 byte)
+    SET_TIME        = 0x01, // [0x01][u32 epochUtc][i16 tzMinutes] (7 bytes)
+    SYNC_START      = 0x02, // [0x02] (1 byte)
+    SYNC_ACK        = 0x03, // [0x03][u16 segmentId] (3 bytes)
+    SYNC_ABORT      = 0x04, // [0x04] (1 byte)
+    CLEAR_LOG       = 0x05, // [0x05] (1 byte)
+    SET_TEMP_OFFSET = 0x06, // [0x06][i16 offsetX100] (3 bytes; 0..8°C, -32768 = mặc định)
+    CALIBRATE_TEMP  = 0x07  // [0x07][i16 referenceX100] (3 bytes; nhiệt kế miệng, chỉ nhận khi Stable)
 };
 
 // Mục 3.4: Loại gói tin trên Characteristic `sync`
@@ -112,7 +166,7 @@ constexpr int16_t BLE_TEMP_INVALID_VALUE = -32768; // 0x8000 theo mục 3.1
 // Mục 3.1: Gói `live` — Đúng 16 bytes (Little-Endian)
 struct BleLivePacket {
     uint32_t epochUtc;         // Offset 0 : Giây từ 1970-01-01 UTC (0 nếu chưa có giờ chuẩn)
-    int16_t  temperatureX100;  // Offset 4 : Nhiệt độ × 100 (-32768 nếu không hợp lệ)
+    int16_t  skinTemperatureX100;  // Offset 4 : Nhiệt độ DA thô × 100 (-32768 nếu không đọc được)
     uint16_t heartRate;        // Offset 6 : Nhịp tim (bpm)
     uint8_t  spo2;             // Offset 8 : SpO2 (%)
     uint8_t  confidence;       // Offset 9 : Độ tin cậy nhịp tim (%)
@@ -156,9 +210,19 @@ struct CsvRecord {
     uint8_t  spo2     = 0; // Trung bình SpO2 hợp lệ (0 nếu SPO2_INVALID)
     uint8_t  conf     = 0; // Trung bình độ tin cậy nhịp tim (0 nếu BIO_INVALID)
     uint8_t  flags      = 0; // BleSampleFlags bitmask
-    uint8_t  ewsScore   = 0; // Lưu kèm điểm NEWS2 phục vụ hiển thị lịch sử trên màn hình TFT
+    uint8_t  ewsScore   = 0; // Lưu kèm điểm cảnh báo sớm phục vụ hiển thị lịch sử trên màn hình TFT
     uint8_t  alertLevel = 0; // Lưu kèm AlertLevel cao nhất trong cửa sổ 10s (Red Score / Medium / High)
 };
+
+// Cờ nhiệt độ dùng chung giữa gói live và CSV (đồng bộ BodyTemperature.h của StickS3)
+inline uint8_t computeTemperatureFlags(bool skinValid, const BodyTempInfo& body) {
+    uint8_t flags = 0;
+    if (!skinValid)                            flags |= BleSampleFlags::TEMP_INVALID;
+    if (!body.stable())                        flags |= BleSampleFlags::TEMP_UNSTABLE;
+    if (body.state == BodyTempState::NotWorn)  flags |= BleSampleFlags::LOOSE;
+    if (!body.calibrated)                      flags |= BleSampleFlags::TEMP_UNCALIBRATED;
+    return flags;
+}
 
 // =============================================================================
 // PHÂN LOẠI CỬ CHỈ CẢM ỨNG MÀN HÌNH (TOUCH GESTURES)

@@ -30,6 +30,7 @@ struct DisplayCache {
     int        lastHR                  = -999;
     int        lastSpO2                = -999;
     int        lastTempTenths          = -999;
+    uint8_t    lastTempState           = 255;
     int        lastConfidence          = -999;
     AlertLevel lastAlertLevel          = static_cast<AlertLevel>(255);
     int        lastEwsScore            = -999;

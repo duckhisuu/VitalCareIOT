@@ -589,7 +589,7 @@ void DisplayManager::drawStaticCriticalAlert(int ewsScore) {
     _tft.setTextDatum(textdatum_t::middle_center);
     _tft.setTextColor(MedicalColors::TEXT_WHITE, MedicalColors::EWS_CRIT_TXT);
     char alertBanner[48];
-    snprintf(alertBanner, sizeof(alertBanner), "CẢNH BÁO KHẨN CẤP (NEWS2: %d)", ewsScore);
+    snprintf(alertBanner, sizeof(alertBanner), "CẢNH BÁO KHẨN CẤP (EWS: %d)", ewsScore);
     _tft.drawString(alertBanner, 165, 25);
 
     // 3 Card chỉ số nguy kịch (SpO2, Nhịp tim, Thân nhiệt)
@@ -689,7 +689,7 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         _tft.setTextDatum(textdatum_t::middle_center);
         _tft.setTextColor(MedicalColors::HR_PILL_TXT, MedicalColors::HR_PILL_BG);
         char confBuf[16];
-        snprintf(confBuf, sizeof(confBuf), "Tin cậy: %d%%", (data.heartRate > 0) ? data.confidence : 0);
+        snprintf(confBuf, sizeof(confBuf), "Tin cậy: %d%%", data.bioValid ? data.confidence : 0);
         _tft.drawString(confBuf, 55, 130);
     }
 
@@ -716,15 +716,18 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         _tft.drawString(spo2Status, 160, 130);
     }
 
-    // 4. Cập nhật Card 3: Thân nhiệt sắc nét
-    int currentTempTenths = (data.tempValid && data.coreTemp > 0.0f)
-                                ? static_cast<int>(lroundf(data.coreTemp * 10.0f))
-                                : -1;
-    if (currentTempTenths != _cache.lastTempTenths || !_cache.isLayoutReady) {
+    // 4. Cập nhật Card 3: Thân nhiệt (ưu tiên bodyC khi có ước tính; < 1 phút/chưa đeo hiện da thô MAX30205)
+    float shownTemp = data.bodyTemp.hasEstimate()
+                          ? data.bodyTemp.bodyC
+                          : (data.skinTempValid ? data.rawSkinTemp : 0.0f);
+    int currentTempTenths = (shownTemp > 0.0f) ? static_cast<int>(lroundf(shownTemp * 10.0f)) : -1;
+    uint8_t tempStateKey = static_cast<uint8_t>(data.bodyTemp.state) | (data.bodyTemp.calibrated ? 0x80 : 0);
+    if (currentTempTenths != _cache.lastTempTenths || tempStateKey != _cache.lastTempState || !_cache.isLayoutReady) {
         _cache.lastTempTenths = currentTempTenths;
-        if (data.tempValid && data.coreTemp > 0.0f) {
+        _cache.lastTempState  = tempStateKey;
+        if (shownTemp > 0.0f) {
             char tempBuf[8];
-            snprintf(tempBuf, sizeof(tempBuf), "%.1f", data.coreTemp);
+            snprintf(tempBuf, sizeof(tempBuf), "%.1f", shownTemp);
             drawCardNumber(220, 66, 90, 42, tempBuf, "C", MedicalColors::TEXT_WHITE, MedicalColors::TEXT_DIM, MedicalColors::CARD_BG);
         } else {
             drawCardNumber(220, 66, 90, 42, "--.-", "C", MedicalColors::TEXT_WHITE, MedicalColors::TEXT_DIM, MedicalColors::CARD_BG);
@@ -734,8 +737,25 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
         _tft.setTextSize(1.0f);
         _tft.setTextDatum(textdatum_t::middle_center);
         _tft.setTextColor(MedicalColors::TEMP_PILL_TXT, MedicalColors::TEMP_PILL_BG);
-        const char* tempStatus = (data.tempValid && data.coreTemp >= 34.0f) ? "Đã tiếp xúc" :
-                                 (data.rawSkinTemp >= SKIN_DETECT_THRESHOLD_C ? "Đang ổn định" : "Chờ tiếp xúc");
+        const char* tempStatus = "Lỗi cảm biến";
+        switch (data.bodyTemp.state) {
+            case BodyTempState::Stable:
+                tempStatus = data.bodyTemp.calibrated ? "Ổn định" : "Chưa HC";
+                break;
+            case BodyTempState::Stabilizing:
+                tempStatus = "Tạm thời";
+                break;
+            case BodyTempState::Measuring:
+                tempStatus = "Da (đang đo)";
+                break;
+            case BodyTempState::NotWorn:
+                tempStatus = "Chưa đeo";
+                break;
+            case BodyTempState::Unavailable:
+            default:
+                tempStatus = "Chờ cảm biến";
+                break;
+        }
         _tft.drawString(tempStatus, 265, 130);
     }
 
@@ -779,7 +799,7 @@ void DisplayManager::updateLiveDashboard(const DateTime& now, const SensorData& 
             _tft.drawString("CHỜ TIẾP XÚC DA", 36, 175);
         } else {
             char ewsTitle[48];
-            snprintf(ewsTitle, sizeof(ewsTitle), "NEWS2: %d • %s", ews.score, ews.statusTitle);
+            snprintf(ewsTitle, sizeof(ewsTitle), "EWS: %d • %s", ews.score, ews.statusTitle);
             if (_tft.textWidth(ewsTitle) > 268) {
                 snprintf(ewsTitle, sizeof(ewsTitle), "%s", ews.statusTitle);
             }

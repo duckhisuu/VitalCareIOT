@@ -6,116 +6,73 @@
 #include "config.h"
 #include "types.h"
 #include "battery_manager.h"
+#include "algorithms/body_temp_estimator.h"
 
 /**
- * @brief Lớp quản trị toàn bộ cảm biến trên bus I2C và ADC nguồn pin
- * Tích hợp MAX30205 (nhiệt độ y tế với lọc EMA),
- * SparkFun SEN-15219 (MAX32664A + MAX30101 với Sample & Hold),
- * RTC DS3231, và BatteryManager đo pin LiPo qua ADC ESP32-S3.
+ * @brief Lớp quản trị toàn bộ cảm biến trên bus I2C và ADC nguồn pin (DỮ LIỆU THÔ — ĐỒNG BỘ STICKS3)
+ * - SparkFun SEN-15219 (MAX32664 + MAX30101): MODE_ONE mặc định của thư viện, GIỮ NGUYÊN số thô
+ *   (không nhân hệ số, không bù SpO2, không lọc EMA/trung vị, không rValue fallback, không giữ mẫu giả).
+ * - MAX30205: đọc thô raw / 256.0f (KHÔNG lọc EMA), ước tính nhiệt độ cơ thể qua BodyTempEstimator
+ *   (lưu song song da thô + cơ thể ước tính, hỗ trợ hiệu chuẩn NVS qua BLE 0x06/0x07).
+ * - RTC DS3231 (lưu thuần UTC + múi giờ NVS) & BatteryManager (ADC GPIO 9).
+ * - Giữ nguyên NXP 9-clock I2C recovery & Hot-Plug tự kết nối lại không cần chân RST/MFIO rời.
  */
 class SensorManager {
 public:
     SensorManager();
 
-    /**
-     * @brief Khởi tạo phần cứng I2C Bus và toàn bộ cảm biến ngoại vi
-     * @return true nếu các cảm biến cốt lõi sẵn sàng hoạt động
-     */
     bool begin();
-
-    /**
-     * @brief Polling dữ liệu quang học từ Bio Hub SEN-15219 và cập nhật điện áp pin
-     * Cần được gọi thường xuyên trong vòng lặp loop() (~50Hz) để tránh tràn FIFO phần cứng
-     */
     void update();
-
-    /**
-     * @brief Lấy ảnh chụp dữ liệu sinh tồn mới nhất (Snapshot)
-     * Đọc MAX30205, tính EMA, áp dụng timeout Sample & Hold cho dữ liệu quang học, đọc pin
-     */
     SensorData getLatestData();
 
-    /**
-     * @brief Lấy thời gian địa phương (UTC + tzMinutes) để hiển thị lên màn hình đồng hồ
-     */
     DateTime getCurrentTime();
-
-    /**
-     * @brief Đồng bộ thời gian chuẩn UTC + múi giờ theo lệnh SET_TIME (0x01) của BLE_PROTOCOL.md
-     */
     void setTimeUtc(uint32_t epochUtc, int16_t tzMinutes = DEFAULT_TZ_MINUTES);
-
-    /**
-     * @brief Đồng bộ theo giờ địa phương (phục vụ lệnh Serial debug)
-     */
     void setTime(uint32_t localUnixTime);
 
-    /**
-     * @brief Các getter phục vụ gói live (16B), status (19B) và bản ghi CSV #v2
-     */
+    // Hiệu chuẩn nhiệt độ cơ thể (BLE 0x06 SET_TEMP_OFFSET, 0x07 CALIBRATE_TEMP)
+    bool calibrateBodyTemp(float referenceC)  { return _tempEstimator.calibrate(referenceC); }
+    bool setBodyTempOffset(float offsetC)     { return _tempEstimator.setOffset(offsetC); }
+    void resetBodyTempOffset()                { _tempEstimator.resetOffset(); }
+    bool isTempCalibrated() const             { return _tempEstimator.current().calibrated; }
+    const BodyTempInfo& getBodyTemp() const   { return _tempEstimator.current(); }
+
+    // Getter phục vụ BLE live (16B), status (19B) và CSV #v3
     bool     isTimeValid() const        { return _timeSynced; }
-    bool     isSensorsReady() const     { return _bioHubConnected || _max30205Ready; }
+    bool     isSensorsReady() const     { return _bioHubConnected; }
+    bool     isMax30205Ready() const    { return _max30205Ready; }
     int16_t  getTzMinutes() const       { return _tzMinutes; }
     uint32_t getEpochUtc() const;
     uint32_t getRecordTimestamp() const;
     uint8_t  getFingerStatus(const SensorData& d) const;
-    const bioData& getLastBioData() const { return _body; }
+    const bioData& getLastBioData() const   { return _body; }
     uint8_t        getLastFifoCount() const { return _lastFifoCount; }
 
-    /**
-     * @brief Lấy thông tin pin LiPo và trạng thái sạc
-     */
     BatteryInfo getBatteryInfo() const { return _batteryManager.getInfo(); }
+    void setScreenAwake(bool awake)    { _batteryManager.setScreenAwake(awake); }
 
-    /**
-     * @brief Đồng bộ trạng thái bật/tắt màn hình cho bộ đo lường pin (bù sụt áp tải động)
-     */
-    void setScreenAwake(bool awake) { _batteryManager.setScreenAwake(awake); }
+    VitalPacket createPacket(const SensorData& data, uint8_t ewsScore, AlertLevel level,
+                             bool isRealtime = false, bool isPeriodic = false);
 
-    /**
-     * @brief Đóng gói dữ liệu thành gói tin 10 bytes chuẩn nhị phân
-     * @param isRealtime Cờ báo gói tin được gửi Real-time (1Hz) do phát hiện bất thường lâm sàng
-     * @param isPeriodic Cờ báo gói tin được gửi định kỳ (5 phút) ở trạng thái bình thường
-     */
-    VitalPacket createPacket(const SensorData& data, uint8_t ewsScore, AlertLevel level, bool isRealtime = false, bool isPeriodic = false);
-
-    /**
-     * @brief Cứu hộ / Khởi tạo lại chip cảm biến quang học Bio Hub
-     */
     void reinitBioHub();
 
 private:
-    float readRawMAX30205();
-    float applyTempEMA(float rawTemp);
+    bool readRawMAX30205(float& outTempC);
+    bool pingI2C(uint8_t addr);
+    void recoverI2CBus();
+    bool configureBioHub(bool allowFastResume);
+    bool tryReconnectBioHub();
 
-    BatteryManager _batteryManager;
-    RTC_DS3231 _rtc;
+    BatteryManager          _batteryManager;
+    BodyTempEstimator       _tempEstimator;
+    RTC_DS3231              _rtc;
     SparkFun_Bio_Sensor_Hub _bioHub;
-    bioData _body;
+    bioData                 _body;
+    bool                    _hasBioSample;
 
-    // Trạng thái bộ lọc EMA thân nhiệt
-    float _filteredSkinTemp;
-    bool  _isTempInitialized;
-
-    // Trạng thái thuật toán quang học Sample & Hold
-    int      _lastValidHR;
-    float    _filteredHR;
-    int      _lastValidSpO2;
-    int      _rawSpO2;
-    int      _lastValidConf;
-    uint32_t _lastValidOpticalTime;
-    uint32_t _lastValidSpO2Time;
     uint32_t _lastBioHubPollTime;
-    uint8_t  _noContactCount;
     uint8_t  _lastFifoCount;
-    uint32_t _contactStartMs;
-    int      _spo2MedianBuf[3];
-    uint8_t  _spo2MedianCount;
-    uint8_t  _spo2MedianIdx;
-    uint8_t  _lowSpo2Streak;
-    bool     _tempContactActive;
 
-    // Trạng thái kết nối phần cứng & tự phục hồi bus I2C (Hot-plug & Bus Guard)
+    // Trạng thái phần cứng & tự phục hồi bus I2C (Hot-plug)
     bool     _rtcReady;
     bool     _timeSynced;
     int16_t  _tzMinutes;
@@ -124,15 +81,12 @@ private:
     bool     _bioHubModeConfigured;
     uint8_t  _consecutiveI2CErrors;
     uint32_t _lastReconnectAttemptTime;
+
     uint8_t  _max30205Addr;
     bool     _max30205Ready;
     uint8_t  _max30205FailCount;
     uint32_t _lastTempProbeMs;
     uint32_t _lastTempReadMs;
+    bool     _cachedSkinValid;
     float    _cachedRawTemp;
-
-    bool pingI2C(uint8_t addr);
-    void recoverI2CBus();
-    bool configureBioHubWrist(bool allowFastResume);
-    bool tryReconnectBioHub();
 };

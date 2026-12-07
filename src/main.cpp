@@ -21,27 +21,25 @@ TouchManager   touchManager;
 StorageManager storageManager;
 BleManager     bleManager;
 AudioAlarm     audioAlarm;
+AlertFilter    alertFilter;
 
-// Bộ tích lũy cửa sổ trung bình 10 giây theo chuẩn BLE_PROTOCOL.md (Mục 1 & 3.6)
+// Bộ tích lũy cửa sổ trung bình 10 giây (lấy mẫu 1 Hz — đồng bộ LogService StickS3)
 struct CsvWindowAccumulator {
     unsigned long windowStartMs = 0;
-    float         tempSum       = 0.0f;   // nhiệt độ cơ thể ước tính
-    uint16_t      tempCount     = 0;
-    float         skinSum       = 0.0f;   // nhiệt độ da
+    unsigned long lastSampleMs  = 0;
+    float         skinSum       = 0.0f;   // Nhiệt độ DA thô (MAX30205)
     uint16_t      skinCount     = 0;
-    uint32_t      hrSum         = 0;
+    uint32_t      hrSum         = 0;      // Nhịp tim THÔ hợp lệ (status==3, conf>=50)
     uint32_t      confSum       = 0;
     uint16_t      hrCount       = 0;
-    uint32_t      spo2Sum       = 0;
+    uint32_t      spo2Sum       = 0;      // SpO2 THÔ hợp lệ (tính riêng, >0 && <=100)
     uint16_t      spo2Count     = 0;
     uint8_t       maxEwsScore   = 0;
     uint8_t       maxAlertLevel = 0;
-    bool          hadAlert      = false;
+    bool          hadAlert      = false;  // Chỉ bật khi CRITICAL (đã qua AlertFilter 8 s)
 
     void reset(unsigned long nowMs) {
         windowStartMs = nowMs;
-        tempSum       = 0.0f;
-        tempCount     = 0;
         skinSum       = 0.0f;
         skinCount     = 0;
         hrSum         = 0;
@@ -94,53 +92,53 @@ size_t      trendRecordsCount = 0;
 size_t      historyScrollOffset = 0;
 
 // =============================================================================
-// ĐÓNG GÓI GÓI TIN `live` (16 BYTES) & `status` (19 BYTES) CHUẨN BLE_PROTOCOL.md
+// ĐÓNG GÓI GÓI TIN `live` (16 BYTES) & `status` (19 BYTES) CHUẨN BLE_PROTOCOL.md v2
+// Giữ nguyên SỐ THÔ cảm biến + gắn cờ chất lượng (đồng bộ SyncService StickS3)
 // =============================================================================
 static BleLivePacket buildBleLivePacket(const SensorData& d, const EWSResult& ews, uint16_t seq) {
     BleLivePacket pkt{};
     pkt.epochUtc = sensorManager.getEpochUtc(); // 0 nếu chưa đồng bộ giờ UTC
-    // Offset 4 là nhiệt độ DA; nhiệt độ cơ thể ước tính nằm ở offset 14 (đúng thứ tự app đọc)
-    bool skinValid = (d.tempValid && d.rawSkinTemp > 0.0f);
-    bool bodyValid = (d.tempValid && d.coreTemp > 0.0f);
-    pkt.temperatureX100 = skinValid
-                              ? static_cast<int16_t>(lroundf(d.rawSkinTemp * 100.0f))
-                              : BLE_TEMP_INVALID_VALUE; // -32768 (0x8000) khi không hợp lệ
-    pkt.bodyTemperatureX100 = bodyValid
-                              ? static_cast<int16_t>(lroundf(d.coreTemp * 100.0f))
-                              : BLE_TEMP_INVALID_VALUE;
 
-    bool hrValid   = (d.fingerDetected && d.heartRate > 0);
-    bool spo2Valid = (hrValid && d.spO2 > 0 && d.spO2 <= 100);
+    // Offset 4: nhiệt độ DA thô (raw/256) × 100; Offset 14: nhiệt độ CƠ THỂ ước tính × 100
+    pkt.skinTemperatureX100 = d.skinTempValid
+                                  ? static_cast<int16_t>(lroundf(d.rawSkinTemp * 100.0f))
+                                  : BLE_TEMP_INVALID_VALUE; // -32768 (0x8000)
+    pkt.bodyTemperatureX100 = d.bodyTemp.hasEstimate()
+                                  ? static_cast<int16_t>(lroundf(d.bodyTemp.bodyC * 100.0f))
+                                  : BLE_TEMP_INVALID_VALUE; // -32768 (0x8000)
 
-    pkt.heartRate    = hrValid   ? static_cast<uint16_t>(d.heartRate) : 0;
-    pkt.spo2         = spo2Valid ? static_cast<uint8_t>(d.spO2) : 0;
-    pkt.confidence   = hrValid   ? static_cast<uint8_t>(constrain(d.confidence, 0, 100)) : 0;
-    pkt.fingerStatus = sensorManager.getFingerStatus(d); // 0=không có vật, 1=đang dò, 3=tiếp xúc tốt
+    // Gửi nguyên số THÔ từ MAX32664; app dựa vào BIO_INVALID / SPO2_INVALID để hiển thị
+    if (d.bioValid) {
+        pkt.heartRate    = d.rawHeartRate;
+        pkt.spo2         = d.rawSpO2;
+        pkt.confidence   = d.rawConfidence;
+        pkt.fingerStatus = d.fingerStatus;
+    }
 
     uint8_t flags = 0;
-    if (!sensorManager.isTimeValid())          flags |= BleSampleFlags::TIME_INVALID;
-    if (!skinValid)                            flags |= BleSampleFlags::TEMP_INVALID;
-    if (!bodyValid)                            flags |= BleSampleFlags::TEMP_UNSTABLE;
-    else                                       flags |= BleSampleFlags::TEMP_UNCALIBRATED; // độ lệch da -> cơ thể là hằng số mặc định
-    if (!hrValid)                              flags |= BleSampleFlags::BIO_INVALID;
-    if (pkt.fingerStatus == 1)                 flags |= BleSampleFlags::LOOSE;
-    if (hrValid && ews.score >= 1)             flags |= BleSampleFlags::ALERT;
-    if (!spo2Valid)                            flags |= BleSampleFlags::SPO2_INVALID;
+    if (!sensorManager.isTimeValid()) flags |= BleSampleFlags::TIME_INVALID;
+    flags |= computeTemperatureFlags(d.skinTempValid, d.bodyTemp);
+    if (!d.heartRateValid)            flags |= BleSampleFlags::BIO_INVALID;
+    if (!d.spo2Valid)                 flags |= BleSampleFlags::SPO2_INVALID;
+    if (ews.level == AlertLevel::CRITICAL) {
+        flags |= BleSampleFlags::ALERT; // Chỉ bật khi CRITICAL (đã qua bộ lọc 8 s)
+    }
 
-    pkt.flags      = flags;
-    pkt.seq        = seq;
+    pkt.flags = flags;
+    pkt.seq   = seq;
     return pkt;
 }
 
 static BleStatusPacket buildBleStatusPacket(const SensorData& d, const StorageStats& stats) {
     BleStatusPacket st{};
-    st.protocolVersion = BLE_PROTOCOL_VERSION; // 1
+    st.protocolVersion = BLE_PROTOCOL_VERSION; // 2
 
     uint8_t sFlags = 0;
-    if (sensorManager.isTimeValid())     sFlags |= BleStatusFlags::RTC_VALID;
-    if (sensorManager.isSensorsReady())  sFlags |= BleStatusFlags::SEN_READY;
-    if (bleManager.isSyncing())          sFlags |= BleStatusFlags::SYNCING;
-    if (storageManager.hasLogOverflow()) sFlags |= BleStatusFlags::LOG_OVERFLOW;
+    if (sensorManager.isTimeValid())      sFlags |= BleStatusFlags::RTC_VALID;
+    if (sensorManager.isSensorsReady())   sFlags |= BleStatusFlags::SEN_READY;
+    if (bleManager.isSyncing())           sFlags |= BleStatusFlags::SYNCING;
+    if (storageManager.hasLogOverflow())  sFlags |= BleStatusFlags::LOG_OVERFLOW;
+    if (sensorManager.isTempCalibrated()) sFlags |= BleStatusFlags::TEMP_CALIBRATED;
 
     st.flags           = sFlags;
     st.battery         = d.battery.percentage;
@@ -244,9 +242,10 @@ void handleTouchGestures() {
         int16_t tapX = 0, tapY = 0;
         touchManager.getLastTapPoint(&tapX, &tapY);
 
-        // 1. Màn hình Cảnh báo nguy kịch -> Chạm để tắt còi báo động khẩn cấp
+        // 1. Màn hình Cảnh báo nguy kịch -> Chạm để tạm dừng còi 120 s (kêu lại nếu nặng hơn hoặc hết giờ)
         if (displayManager.getScreenMode() == ScreenMode::CRITICAL_ALERT) {
-            if (Serial) Serial.printf("[TOUCH] Xác nhận tắt còi báo động khẩn cấp tại (%d, %d)\n", tapX, tapY);
+            if (Serial) Serial.printf("[TOUCH] Xác nhận im còi 120s tại (%d, %d)\n", tapX, tapY);
+            alertFilter.acknowledge(millis());
             displayManager.acknowledgeCriticalAlert();
             audioAlarm.stop();
             forceUiRefresh = true;
@@ -287,12 +286,20 @@ void handleTouchGestures() {
         if (Serial) Serial.printf("[TOUCH] Chạm tại (%d, %d)\n", tapX, tapY);
 
     } else if (gesture == TouchGesture::SWIPE_LEFT) {
+        if (displayManager.getScreenMode() == ScreenMode::CRITICAL_ALERT) {
+            alertFilter.acknowledge(millis());
+            audioAlarm.stop();
+        }
         displayManager.nextScreen();
         historyCacheDirty = true;
         forceUiRefresh = true;
         if (Serial) Serial.printf("[TOUCH] Vuốt sang trái -> Chuyển màn hình: %d\n", static_cast<int>(displayManager.getScreenMode()));
 
     } else if (gesture == TouchGesture::SWIPE_RIGHT) {
+        if (displayManager.getScreenMode() == ScreenMode::CRITICAL_ALERT) {
+            alertFilter.acknowledge(millis());
+            audioAlarm.stop();
+        }
         displayManager.prevScreen();
         historyCacheDirty = true;
         forceUiRefresh = true;
@@ -348,6 +355,10 @@ void handleNavigationControls() {
                 wakeScreenOnInteraction();
             } else {
                 wakeScreenOnInteraction();
+                if (displayManager.getScreenMode() == ScreenMode::CRITICAL_ALERT) {
+                    alertFilter.acknowledge(now);
+                    audioAlarm.stop();
+                }
                 displayManager.nextScreen();
                 historyCacheDirty = true;
                 forceUiRefresh = true;
@@ -450,17 +461,38 @@ void setup() {
     }
     sensorManager.setScreenAwake(true);
 
-    // 5. Khởi tạo hệ thống lưu trữ Segment CSV #v2 + Đệm RAM 60s
+    // 5. Khởi tạo hệ thống lưu trữ Segment CSV #v3 + Đệm RAM 60s
     if (storageManager.begin(true)) {
-        Serial.println("[INIT] StorageManager: Segment CSV #v2 & 60s RAM Buffer ready.");
+        Serial.println("[INIT] StorageManager: Segment CSV #v3 & 60s RAM Buffer ready.");
     } else {
         Serial.println("[WARN] StorageManager: LittleFS mount warning.");
     }
 
-    // 6. Khởi tạo Bluetooth Low Energy chuẩn BLE_PROTOCOL.md v1 (VitalCare-XXXX, MTU=185, 0 dBm)
+    // 6. Khởi tạo Bluetooth Low Energy chuẩn BLE_PROTOCOL.md v2 (MTU=185, 0 dBm)
     bleManager.setStorageManager(&storageManager);
     bleManager.setTimeSyncCallback([](uint32_t epochUtc, int16_t tzMinutes) {
         sensorManager.setTimeUtc(epochUtc, tzMinutes);
+        forceUiRefresh = true;
+    });
+    bleManager.setTempOffsetCallback([](int16_t offsetX100) {
+        if (offsetX100 == BLE_TEMP_INVALID_VALUE) {
+            sensorManager.resetBodyTempOffset();
+            if (Serial) Serial.println("[TEMP] Offset reset to default (2.20 C).");
+        } else {
+            float off = offsetX100 / 100.0f;
+            bool ok = sensorManager.setBodyTempOffset(off);
+            if (Serial) Serial.printf("[TEMP] SET_TEMP_OFFSET %.2f C -> %s\n", off, ok ? "OK" : "REJECTED (0..8C)");
+        }
+        forceUiRefresh = true;
+    });
+    bleManager.setTempCalibrateCallback([](int16_t referenceX100) {
+        float refC = referenceX100 / 100.0f;
+        bool ok = sensorManager.calibrateBodyTemp(refC);
+        if (Serial) {
+            Serial.printf("[TEMP] CALIBRATE_TEMP ref=%.2f C -> %s (offset=%.2f C)\n",
+                          refC, ok ? "OK" : "REJECTED (not stable or out of 0..8C)",
+                          sensorManager.getBodyTemp().offsetC);
+        }
         forceUiRefresh = true;
     });
     if (bleManager.begin()) {
@@ -477,8 +509,9 @@ void setup() {
     lastTouchTime        = now;
     lastSystemActiveTime = now;
     csvWindow.reset(now);
+    csvWindow.lastSampleMs = now;
     forceUiRefresh       = true;
-    Serial.println("[OK] System Ready. Auto Screen-Sleep (15s), 60s RAM CSV Buffer & BLE Protocol v1 active.\n");
+    Serial.println("[OK] System Ready. RAW Sensors (StickS3 algo), CSV #v3 & BLE Protocol v2 active.\n");
 }
 
 
@@ -543,6 +576,26 @@ static void pollSerialTimeCommandNonBlocking() {
                                       seconds, demoSpO2, demoHeartRate);
                     }
                     forceUiRefresh = true;
+                } else if (line.startsWith("CAL ") || line.startsWith("cal ")) {
+                    float refC = line.substring(4).toFloat();
+                    bool ok = sensorManager.calibrateBodyTemp(refC);
+                    Serial.printf("[SERIAL-CMD] CALIBRATE_TEMP %.2f C -> %s (offset=%.2f C)\n",
+                                  refC, ok ? "OK" : "REJECTED (wait until Stable)",
+                                  sensorManager.getBodyTemp().offsetC);
+                    forceUiRefresh = true;
+                } else if (line.startsWith("OFFSET ") || line.startsWith("offset ")) {
+                    String arg = line.substring(7);
+                    arg.trim();
+                    if (arg.equalsIgnoreCase("RESET")) {
+                        sensorManager.resetBodyTempOffset();
+                        Serial.println("[SERIAL-CMD] Temp offset reset to default 2.20 C.");
+                    } else {
+                        float off = arg.toFloat();
+                        bool ok = sensorManager.setBodyTempOffset(off);
+                        Serial.printf("[SERIAL-CMD] SET_TEMP_OFFSET %.2f C -> %s\n",
+                                      off, ok ? "OK" : "REJECTED (range 0..8C)");
+                    }
+                    forceUiRefresh = true;
                 }
             }
         } else if (rxLen < sizeof(rxBuf) - 1) {
@@ -583,14 +636,12 @@ void loop() {
     // 4. Luôn duy trì kết nối & máy trạng thái truyền Segment CSV #v2 chạy nền
     bleManager.update();
 
-    // 4b. Cập nhật phát còi báo động khẩn cấp SOS (nếu có nguy kịch EWS >= 3)
-    bool isCrit = (displayManager.getScreenMode() == ScreenMode::CRITICAL_ALERT);
-    bool isSilenced = displayManager.isCriticalSilenced();
-    audioAlarm.update(isCrit, isSilenced);
+    // 4b. Cập nhật phát còi báo động khẩn cấp SOS (do AlertFilter điều phối 8s/15s/120s)
+    audioAlarm.update(alertFilter.isSoundOn(), false);
 
-    // 5. Chu kỳ thu thập sinh hiệu, tích lũy cửa sổ CSV 10s, bắn BLE & cập nhật UI:
+    // 5. Chu kỳ thu thập sinh hiệu THÔ, tích lũy cửa sổ CSV 10s (1 Hz), bắn BLE & cập nhật UI:
     //    - Khi màn hình bật: 500ms (2Hz mượt mà)
-    //    - Khi màn hình ngủ: 1000ms (1Hz chuẩn BLE_PROTOCOL.md, giảm 50% tải I2C/CPU nền)
+    //    - Khi màn hình ngủ: 1000ms (1Hz chuẩn BLE_PROTOCOL.md)
     unsigned long currentMillis = millis();
     uint32_t processInterval = displayManager.isScreenSleeping() ? 1000UL : UI_UPDATE_INTERVAL_MS;
 
@@ -598,69 +649,75 @@ void loop() {
         lastSampleTime = currentMillis;
         forceUiRefresh = false;
 
-        // Lấy snapshot dữ liệu sinh tồn và thời gian địa phương
+        // Lấy snapshot dữ liệu sinh tồn THÔ và thời gian địa phương
         SensorData vitalData = sensorManager.getLatestData();
         if (demoAlertActive()) {
-            // Số giả lập thay cho số đo: có mạch, độ tin cậy cao, để app và máy chủ xử lý như một lần đo thật
+            // Số giả lập cho chế độ demo ALERT: gán cả trường thô & cờ hợp lệ
+            vitalData.bioValid       = true;
+            vitalData.rawHeartRate   = static_cast<uint16_t>(demoHeartRate);
+            vitalData.rawSpO2        = static_cast<uint8_t>(demoSpO2);
+            vitalData.rawConfidence  = 95;
+            vitalData.fingerStatus   = BIO_VALID_STATUS;
+            vitalData.fingerDetected = true;
+            vitalData.heartRateValid = true;
+            vitalData.spo2Valid      = true;
             vitalData.heartRate      = demoHeartRate;
             vitalData.spO2           = demoSpO2;
             vitalData.confidence     = 95;
-            vitalData.fingerDetected = true;
         }
         DateTime now = sensorManager.getCurrentTime();
-        bool patientDetected = (vitalData.fingerDetected && vitalData.heartRate > 0);
+        bool skinWorn        = (vitalData.skinTempValid && vitalData.bodyTemp.state != BodyTempState::NotWorn);
+        bool patientDetected = (vitalData.fingerDetected || skinWorn);
         bool justDetached    = (wasPatientDetected && !patientDetected);
 
-        // Chống Deep Sleep khi đang đeo trên tay, đang kết nối BLE hoặc đang cắm sạc
+        // Chống Deep Sleep khi đang đeo, đang kết nối BLE hoặc đang cắm sạc
         if (patientDetected || bleManager.isConnected() || vitalData.battery.isCharging) {
             lastSystemActiveTime = currentMillis;
         }
 
-        // Đánh giá cảnh báo sớm lâm sàng (Early Warning Score Engine)
-        EWSResult ews = EWSEngine::evaluate(vitalData.heartRate, vitalData.spO2,
-                                            vitalData.tempValid ? vitalData.coreTemp : 0.0f,
-                                            vitalData.fingerDetected);
+        // Đánh giá điểm cảnh báo sớm (dựa trên NEWS2 — 3 chỉ số) qua bộ lọc thời gian AlertFilter (8s/15s/120s)
+        EWSResult ews = alertFilter.update(currentMillis, vitalData);
 
-        // Nếu phát hiện nguy kịch EWS >= 3 khi màn hình đang ngủ -> Tự động đánh thức màn hình khẩn cấp!
-        if (ews.level == AlertLevel::CRITICAL && !displayManager.isCriticalSilenced() && displayManager.isScreenSleeping()) {
-            wakeScreenOnInteraction();
+        // Đồng bộ trạng thái im còi (nếu hết hạn 120 s hoặc nặng thêm -> mở lại CRITICAL_ALERT)
+        if (ews.level == AlertLevel::CRITICAL && !ews.silenced) {
+            displayManager.resetCriticalSilence();
+            if (displayManager.isScreenSleeping()) {
+                wakeScreenOnInteraction();
+            }
         }
 
-        // --- A. TÍCH LŨY CỬA SỐ TRUNG BÌNH 10 GIÂY & BỘ ĐỆM RAM 60 GIÂY (LỌC MẪU RỖNG) ---
-        if (vitalData.tempValid && vitalData.coreTemp > 0.0f) {
-            csvWindow.tempSum += vitalData.coreTemp;
-            csvWindow.tempCount++;
+        // --- A. TÍCH LŨY CỬA SỐ TRUNG BÌNH 10 GIÂY (LẤY MẪU 1 Hz GIỐNG LogService STICKS3) ---
+        if (ews.level == AlertLevel::CRITICAL) {
+            csvWindow.hadAlert = true;
         }
-        if (vitalData.tempValid && vitalData.rawSkinTemp > 0.0f) {
-            csvWindow.skinSum += vitalData.rawSkinTemp;
-            csvWindow.skinCount++;
-        }
-        if (patientDetected) {
-            csvWindow.hrSum   += static_cast<uint32_t>(vitalData.heartRate);
-            csvWindow.confSum += static_cast<uint32_t>(constrain(vitalData.confidence, 0, 100));
-            csvWindow.hrCount++;
+        if (currentMillis - csvWindow.lastSampleMs >= CSV_SAMPLE_INTERVAL_MS) {
+            csvWindow.lastSampleMs = currentMillis;
 
-            // Tính trung bình SpO2 riêng biệt (không để mẫu 0 kéo thấp trung bình theo Mục 3.6)
-            if (vitalData.spO2 > 0 && vitalData.spO2 <= 100) {
-                csvWindow.spo2Sum += static_cast<uint32_t>(vitalData.spO2);
+            if (vitalData.skinTempValid) {
+                csvWindow.skinSum += vitalData.rawSkinTemp;
+                csvWindow.skinCount++;
+            }
+            if (vitalData.heartRateValid) {
+                csvWindow.hrSum   += static_cast<uint32_t>(vitalData.rawHeartRate);
+                csvWindow.confSum += static_cast<uint32_t>(vitalData.rawConfidence);
+                csvWindow.hrCount++;
+            }
+            if (vitalData.spo2Valid) {
+                csvWindow.spo2Sum += static_cast<uint32_t>(vitalData.rawSpO2);
                 csvWindow.spo2Count++;
             }
-
             if (ews.score > csvWindow.maxEwsScore) {
                 csvWindow.maxEwsScore = static_cast<uint8_t>(ews.score);
             }
             if (static_cast<uint8_t>(ews.level) > csvWindow.maxAlertLevel) {
                 csvWindow.maxAlertLevel = static_cast<uint8_t>(ews.level);
             }
-            if (ews.score >= 1) {
-                csvWindow.hadAlert = true;
-            }
         }
 
-        // Chốt sổ mỗi 10 giây (CSV_WINDOW_INTERVAL_MS = 10000ms)
+        // Chốt sổ mỗi 10 giây (CSV_WINDOW_INTERVAL_MS = 10000ms) -> CSV #v3
         if (currentMillis - csvWindow.windowStartMs >= CSV_WINDOW_INTERVAL_MS) {
-            // Bộ lọc mẫu rỗng: CHỈ lưu khi thực sự có đeo tay (hrCount > 0), bỏ qua hoàn toàn các mẫu 0,0,0,36
-            if (csvWindow.hrCount > 0) {
+            // Lưu khi có nhịp tim hợp lệ HOẶC đang đeo ấm da >= 30°C (bỏ qua khi để không trên bàn)
+            if (csvWindow.hrCount > 0 || skinWorn) {
                 CsvRecord rec{};
                 rec.ts = sensorManager.getRecordTimestamp();
 
@@ -670,41 +727,36 @@ void loop() {
                 }
                 if (csvWindow.skinCount > 0) {
                     rec.t100 = static_cast<int16_t>(lroundf((csvWindow.skinSum / csvWindow.skinCount) * 100.0f));
-                } else {
-                    rec.t100 = 0;
-                    rFlags |= BleSampleFlags::TEMP_INVALID;
                 }
-                if (csvWindow.tempCount > 0) {
-                    rec.tb100 = static_cast<int16_t>(lroundf((csvWindow.tempSum / csvWindow.tempCount) * 100.0f));
-                    rFlags |= BleSampleFlags::TEMP_UNCALIBRATED;
-                } else {
-                    rec.tb100 = 0;
-                    rFlags |= BleSampleFlags::TEMP_UNSTABLE;
+                if (vitalData.bodyTemp.hasEstimate()) {
+                    rec.tb100 = static_cast<int16_t>(lroundf(vitalData.bodyTemp.bodyC * 100.0f));
                 }
+                rFlags |= computeTemperatureFlags(csvWindow.skinCount > 0, vitalData.bodyTemp);
 
-                rec.hr   = static_cast<uint16_t>((csvWindow.hrSum + (csvWindow.hrCount / 2)) / csvWindow.hrCount);
-                rec.conf = static_cast<uint8_t>(constrain(
-                    static_cast<int>((csvWindow.confSum + (csvWindow.hrCount / 2)) / csvWindow.hrCount), 0, 100));
+                if (csvWindow.hrCount > 0) {
+                    rec.hr   = static_cast<uint16_t>((csvWindow.hrSum + (csvWindow.hrCount / 2)) / csvWindow.hrCount);
+                    rec.conf = static_cast<uint8_t>(constrain(
+                        static_cast<int>((csvWindow.confSum + (csvWindow.hrCount / 2)) / csvWindow.hrCount), 0, 100));
+                } else {
+                    rFlags |= BleSampleFlags::BIO_INVALID;
+                }
 
                 if (csvWindow.spo2Count > 0) {
                     rec.spo2 = static_cast<uint8_t>(constrain(
                         static_cast<int>((csvWindow.spo2Sum + (csvWindow.spo2Count / 2)) / csvWindow.spo2Count), 1, 100));
                 } else {
-                    rec.spo2 = 0;
                     rFlags |= BleSampleFlags::SPO2_INVALID;
                 }
 
                 if (csvWindow.hadAlert) {
-                    rFlags |= BleSampleFlags::ALERT;
+                    rFlags |= BleSampleFlags::ALERT; // Chỉ bật khi CRITICAL
                 }
 
                 rec.flags      = rFlags;
                 rec.ewsScore   = csvWindow.maxEwsScore;
                 rec.alertLevel = csvWindow.maxAlertLevel;
 
-                // Đưa vào bộ đệm RAM 60s (ép flush ngay nếu có cảnh báo khẩn cấp CRITICAL hoặc NEWS2 >= 5)
-                bool urgentFlush = (csvWindow.maxAlertLevel >= static_cast<uint8_t>(AlertLevel::CRITICAL) ||
-                                    csvWindow.maxEwsScore >= 5);
+                bool urgentFlush = csvWindow.hadAlert;
                 if (storageManager.appendCsvRecord(rec, sensorManager.getTzMinutes(), urgentFlush)) {
                     historyCacheDirty = true;
                 }
@@ -759,12 +811,18 @@ void loop() {
             const char* bleState = !bleConn               ? "--"   :
                                    bleManager.isSyncing() ? "SYNC" : "LIVE";
             const bioData& rawBio = sensorManager.getLastBioData();
-            Serial.printf("[%02d:%02d:%02d] HR:%3d | SpO2:%3d%% (Conf:%2d%%) | Skin:%4.1fC Body:%4.1fC(%s) | BAT:%.2fV(%d%%%s) | NEWS2:%d | Seg:%u | BLE:%s | LCD:%s | RAW st:%u hr:%u spo2:%u conf:%u R:%.2f fifo:%u\n",
+            const char* tState = (vitalData.bodyTemp.state == BodyTempState::Stable)      ? "stable" :
+                                 (vitalData.bodyTemp.state == BodyTempState::Stabilizing) ? "stab"   :
+                                 (vitalData.bodyTemp.state == BodyTempState::Measuring)   ? "meas"   :
+                                 (vitalData.bodyTemp.state == BodyTempState::NotWorn)     ? "unworn" : "err";
+            Serial.printf("[%02d:%02d:%02d] HR:%3d | SpO2:%3d%% | Skin:%5.2fC Body:%5.2fC(%s,off=%.2f%s) | BAT:%.2fV(%d%%%s) | EWS:%d | Seg:%u | BLE:%s | LCD:%s | RAW st:%u hr:%u spo2:%u conf:%u fifo:%u\n",
                           now.hour(), now.minute(), now.second(),
-                          vitalData.heartRate, vitalData.spO2, vitalData.confidence,
-                          vitalData.rawSkinTemp > -900.0f ? vitalData.rawSkinTemp : 0.0f,
-                          vitalData.tempValid ? vitalData.coreTemp : 0.0f,
-                          vitalData.tempValid ? "valid" : "none",
+                          vitalData.heartRate, vitalData.spO2,
+                          vitalData.skinTempValid ? vitalData.rawSkinTemp : 0.0f,
+                          vitalData.bodyTemp.hasEstimate() ? vitalData.bodyTemp.bodyC : 0.0f,
+                          tState,
+                          vitalData.bodyTemp.offsetC,
+                          vitalData.bodyTemp.calibrated ? ",cal" : "",
                           vitalData.battery.voltage, vitalData.battery.percentage,
                           vitalData.battery.isCharging ? "+" : "",
                           ews.score,
@@ -772,7 +830,7 @@ void loop() {
                           bleState,
                           scrState,
                           rawBio.status, rawBio.heartRate, rawBio.oxygen, rawBio.confidence,
-                          rawBio.rValue, static_cast<unsigned>(sensorManager.getLastFifoCount()));
+                          static_cast<unsigned>(sensorManager.getLastFifoCount()));
         }
     }
 

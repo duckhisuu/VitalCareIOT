@@ -23,6 +23,10 @@ BleManager::BleManager()
       _ackedSegmentId(0),
       _cmdSyncAbort(false),
       _cmdClearLog(false),
+      _cmdSetTempOffset(false),
+      _pendingTempOffsetX100(0),
+      _cmdCalibrateTemp(false),
+      _pendingRefTempX100(0),
       _syncState(SyncState::IDLE),
       _syncSegId(0),
       _syncChunkIdx(0),
@@ -34,7 +38,9 @@ BleManager::BleManager()
       _lastStatusNotifyMs(0),
       _statusDirty(true),
       _storageMgr(nullptr),
-      _timeSyncCallback(nullptr) {}
+      _timeSyncCallback(nullptr),
+      _tempOffsetCallback(nullptr),
+      _tempCalibrateCallback(nullptr) {}
 
 bool BleManager::begin(const char* devicePrefix) {
     // 1. Giữ tên cố định `VC-DEMO-BN01` nếu được cấu hình, ngược lại dùng `VitalCare-XXXX` theo MAC
@@ -71,9 +77,11 @@ bool BleManager::begin(const char* devicePrefix) {
     );
     _pCharLive->addDescriptor(new BLE2902());
     BleLivePacket initLive{};
-    initLive.temperatureX100 = BLE_TEMP_INVALID_VALUE;
-    initLive.flags = BleSampleFlags::TIME_INVALID | BleSampleFlags::TEMP_INVALID |
-                     BleSampleFlags::BIO_INVALID  | BleSampleFlags::SPO2_INVALID;
+    initLive.skinTemperatureX100 = BLE_TEMP_INVALID_VALUE;
+    initLive.bodyTemperatureX100 = BLE_TEMP_INVALID_VALUE;
+    initLive.flags = BleSampleFlags::TIME_INVALID  | BleSampleFlags::TEMP_INVALID |
+                     BleSampleFlags::BIO_INVALID   | BleSampleFlags::SPO2_INVALID |
+                     BleSampleFlags::TEMP_UNSTABLE | BleSampleFlags::TEMP_UNCALIBRATED;
     _pCharLive->setValue(reinterpret_cast<uint8_t*>(&initLive), sizeof(BleLivePacket));
 
     // 5. Characteristic `control` (06b40003): WRITE, WRITE_NR — Lệnh điều khiển từ App Flutter
@@ -207,6 +215,28 @@ void BleManager::onWrite(BLECharacteristic* pCharacteristic) {
         case BleCtrlOpcode::CLEAR_LOG:
             _cmdClearLog = true;
             break;
+
+        case BleCtrlOpcode::SET_TEMP_OFFSET: {
+            // Mục 3.3: [0x06][i16 offsetX100 LE] (3 bytes; -32768 = về mặc định)
+            if (len >= 3) {
+                int16_t val = 0;
+                memcpy(&val, data + 1, sizeof(int16_t));
+                _pendingTempOffsetX100 = val;
+                _cmdSetTempOffset      = true;
+            }
+            break;
+        }
+
+        case BleCtrlOpcode::CALIBRATE_TEMP: {
+            // Mục 3.3: [0x07][i16 referenceX100 LE] (3 bytes; nhiệt kế miệng)
+            if (len >= 3) {
+                int16_t val = 0;
+                memcpy(&val, data + 1, sizeof(int16_t));
+                _pendingRefTempX100 = val;
+                _cmdCalibrateTemp   = true;
+            }
+            break;
+        }
 
         default:
             if (Serial) {
@@ -421,6 +451,24 @@ void BleManager::update() {
         abortActiveSync("CLEAR_LOG command");
         if (_storageMgr) {
             _storageMgr->clearAllData();
+        }
+        _statusDirty = true;
+    }
+
+    if (_cmdSetTempOffset) {
+        _cmdSetTempOffset = false;
+        int16_t offX100 = _pendingTempOffsetX100;
+        if (_tempOffsetCallback) {
+            _tempOffsetCallback(offX100);
+        }
+        _statusDirty = true;
+    }
+
+    if (_cmdCalibrateTemp) {
+        _cmdCalibrateTemp = false;
+        int16_t refX100 = _pendingRefTempX100;
+        if (_tempCalibrateCallback) {
+            _tempCalibrateCallback(refX100);
         }
         _statusDirty = true;
     }
